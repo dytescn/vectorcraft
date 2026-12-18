@@ -18,7 +18,7 @@
     "windows": {
       "./target/release/vectorcraft.exe": {
         "file": "vectorcraft.exe",
-        "sha256": "32431d92958165b1528030e9428fb3aad61865004d15e21b890319c564bae468"
+        "sha256": "96f22bdba55eb20f268e8bca800f1047b8e395cda167dc8831dfaf23cbb82046"
       }
     }
   },
