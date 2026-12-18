@@ -1,0 +1,25 @@
+{
+  "name": "vectorcraft",
+  "uuid": "e3e7ef34-7a65-47e7-a10e-e5bb9a6ba847",
+  "version": "0.25.3",
+  "description": "VectorCraft: An open-source, clean-room reimplementation of Adobe Illustrator, built in pure Rust",
+  "keywords": [
+    "design_soft",
+    "vectorcraft"
+  ],
+  "author": "funxdata",
+  "type": "design_soft",
+  "license": "MIT OR Apache-2.0",
+  "exports": {},
+  "platform-exports": {
+    "windows": {
+      "./target/release/vectorcraft.exe": "vectorcraft.exe"
+    },
+    "linux": {
+      "./target/release/vectorcraft": "vectorcraft.bin"
+    },
+    "macos": {
+      "./target/release/vectorcraft": "vectorcraft.app"
+    }
+  }
+}

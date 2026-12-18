@@ -1,0 +1,135 @@
+name: Dytes Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dytes-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            binary: vectorcraft.exe
+          - os: ubuntu-24.04
+            platform: linux
+            binary: vectorcraft
+          - os: macos-latest
+            platform: macos
+            binary: vectorcraft
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read and verify version
+        shell: bash
+        run: |
+          set -euo pipefail
+          project=$(node -p "require('./dytes.json').name")
+          version=$(node -p "require('./dytes.json').version")
+          pkg_type=$(node -p "require('./dytes.json').type")
+          cargo_version=$(cargo metadata --format-version 1 --no-deps \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);const p=j.packages.find(p=>p.name===process.argv[1]);console.log(p.version)})' "$project")
+
+          echo "manifest=$version cargo=$cargo_version"
+          test "$version" = "$cargo_version"
+          test "$pkg_type" = "design_soft"
+
+          # tag 发布时，tag 名必须与版本一致（vX.Y.Z）
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            test "v$version" = "$GITHUB_REF_NAME"
+          fi
+
+      - name: Build release
+        shell: bash
+        run: cargo build --release -p vectorcraft
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vectorcraft-${{ matrix.platform }}
+          path: target/release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish ${{ matrix.platform }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # 各平台发布会更新同一份 dytes.json / packages.json，串行执行以避免
+      # read-modify-write 互相覆盖 checksums。
+      max-parallel: 1
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-24.04
+            platform: linux
+          - os: macos-latest
+            platform: macos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: vectorcraft-${{ matrix.platform }}
+          path: target/release
+
+      - name: Check package
+        uses: dytescn/dytes@v0.3.11
+        with:
+          command: check
+          dir: .
+
+      - name: Publish with dytes
+        uses: dytescn/dytes@v0.3.11
+        with:
+          command: publish
+          args: --force
+          dir: .
