@@ -160,6 +160,49 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
     }
 }
 
+/// Ctrl+X and then Ctrl+V or Ctrl+Alt+V (Paste without Formatting) in one batch with a drawing tool's value box open: the
+/// paste reads the text the Cut published, also when a click earlier in the batch opens the box. With no box open, the
+/// paste keeps the clipboard its key saw.
+#[test]
+fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
+    use std::sync::Arc;
+
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) };
+    let plain = Modifiers { alt: true, ..ctrl };
+    let click = Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl };
+    let cases = [(true, ctrl, 11), (true, plain, 11), (false, ctrl, 10), (false, plain, 10)];
+    for (value_box, modifiers, sequence, clicked) in cases.into_iter().flat_map(|(b, m, s)| [(b, m, s, false), (b, m, s, true)]) {
+        let ctx = egui::Context::default();
+        let show = |open: bool| ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.has-keys"), open));
+        show(value_box && !clicked);
+        let mut route = host_services::WindowsClipboardKeys::default();
+        let mut raw = egui::RawInput { events: vec![press(Key::X, ctrl), press(Key::V, modifiers)], ..Default::default() };
+        if clicked {
+            raw.events.insert(0, click.clone());
+        }
+        route.route(&ctx, &mut raw, |_| false, || Some(Arc::new(stamp(10))), |_| panic!("canvas must not read text"));
+        if clicked {
+            assert_eq!(raw.events, std::slice::from_ref(&click));
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+            show(value_box);
+            raw = egui::RawInput::default();
+            route.route(&ctx, &mut raw, |_| false, || panic!("the presses were seen"), |_| panic!("canvas must not read text"));
+        }
+        assert_eq!(raw.events, [Event::Cut]);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        route.publication_finished(ViewportId::ROOT, Some(stamp(11)));
+
+        let mut raw = egui::RawInput::default();
+        let offer = route.route(&ctx, &mut raw, |_| false, || panic!("the press was seen"), |_| panic!("canvas must not read text"));
+        assert_eq!(offer.map(|offer| offer.sequence), Some(sequence), "value box open: {value_box}, {modifiers:?}, clicked: {clicked}");
+        assert_eq!(raw.events, [press(Key::V, modifiers)]);
+    }
+}
+
 #[test]
 fn windows_paste_replayed_after_a_runtime_click_uses_canvas_focus() {
     use craft::behavior::{Input, Sense};
@@ -312,7 +355,7 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         }],
         ..Default::default()
     };
-    let mut reported = None;
+    let mut asked = false;
     host_services::WindowsClipboardKeys::default().route(
         &ctx,
         &mut raw,
@@ -320,13 +363,13 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         || None,
         |offer| {
             assert!(offer.is_none());
-            let result = Err(craft::platform::clipboard::ClipboardError::Busy);
-            reported = result.as_ref().err().map(ToString::to_string);
-            result
+            asked = true;
+            Err(craft::platform::clipboard::ClipboardError::Busy)
         },
     );
-    assert_eq!(reported.as_deref(), Some(craft::platform::clipboard::ClipboardError::Busy.to_string().as_str()));
-    assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), reported);
+    assert!(asked, "the paste asked for the clipboard's text");
+    let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+    assert_eq!(reported.as_deref(), Some("another app is using the clipboard. Try pasting again."));
     assert!(raw.events.is_empty());
 }
 
@@ -902,7 +945,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
         assert_eq!(decision.overridden, None);
         let family = captions.family;
         let ctx = egui::Context::default();
-        let spec = main_window_spec(desktop_shell_info(backend, false), Arc::new(craft::window::system::NoWindows), |_| Ok(())).frame(decision);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let spec = main_window_spec(desktop_shell_info(backend, false), windows, SystemReader::unwatched(), |_| Ok(())).frame(decision);
         craft::ui::install(&ctx, spec).unwrap();
         window_frame::install_caption_layout(&ctx, read_env);
         let host = WindowHost::of(&ctx);
@@ -962,7 +1006,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
 fn help_links_open_through_the_main_windows_link_opener() {
     let opened = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = Arc::clone(&opened);
-    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), Arc::new(craft::window::system::NoWindows), move |url: &str| {
+    let windows = Arc::new(craft::window::system::NoWindows);
+    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), windows, SystemReader::unwatched(), move |url: &str| {
         seen.lock().unwrap().push(url.to_owned());
         Ok(())
     });
@@ -975,6 +1020,78 @@ fn help_links_open_through_the_main_windows_link_opener() {
     frames.idle(2, |ui| app.tick(ui.ctx()));
     assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
+/// The main window's interface takes reduced motion from the system reader it is installed with, also in an X11 window
+/// whose scale carries the desktop's text size. The interface keeps that size and sets UI Scaling over it.
+#[test]
+fn the_main_window_follows_the_systems_reduced_motion() {
+    use craft::behavior::MotionMode;
+    use craft::ui::runtime::env::ScaleChoice;
+
+    // Whether the system asks for reduced motion, the window's backend, and whether an X11 window's scale carries the
+    // text size.
+    let motion = |reduced: bool, backend: Backend, carried: bool| {
+        let system = SystemReader::unwatched();
+        system.report_reduced_motion(reduced);
+        system.report_text_in_window(carried);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(backend, false), windows, system, |_| Ok(()))).unwrap();
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiScaling", "value": 1.5})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
+        let mut motion = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            assert_eq!(input.root.scale_choice, ScaleChoice::OverWindow, "the text size stays in the window's scale");
+            assert_eq!(input.root.scale.0, 1.5, "UI Scaling at 1.5");
+            motion = Some(input.root.resolved(&ctx).motion);
+            input
+        });
+        motion.expect("the frame got its root values")
+    };
+    assert_eq!(motion(true, Backend::Wayland, false), MotionMode::Reduced);
+    assert_eq!(motion(false, Backend::Wayland, false), MotionMode::Full);
+    assert_eq!(motion(true, Backend::X11, false), MotionMode::Reduced);
+    assert_eq!(motion(true, Backend::X11, true), MotionMode::Reduced, "the window's scale carries the text size");
+    assert_eq!(motion(false, Backend::X11, true), MotionMode::Full);
+}
+
+/// With User Interface › Contrast at System the main window's interface takes the contrast of the system reader it is
+/// installed with, from its first frame. Standard and High do not read it.
+#[test]
+fn the_main_window_takes_the_systems_contrast_where_the_preference_asks_for_it() {
+    use craft::platform::appearance::Contrast as Asked;
+    use craft::theme::Contrast;
+
+    // An X11 window whose scale carries the desktop's text size, as under GNOME and Cinnamon, reads it too.
+    let shown = |saved: &str, asked: Option<Asked>| {
+        let system = SystemReader::unwatched();
+        system.report_text_in_window(true);
+        if let Some(asked) = asked {
+            system.report_contrast(asked);
+        }
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(Backend::X11, false), windows, system, |_| Ok(()))).unwrap();
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiContrast", "value": saved})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
+        app.adopt_context(&ctx);
+        let mut shown = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            shown = Some(input.root.resolved(&ctx).contrast);
+            input
+        });
+        shown.expect("the frame got its root values")
+    };
+    assert_eq!(shown("system", Some(Asked::High)), Contrast::High);
+    assert_eq!(shown("system", Some(Asked::Standard)), Contrast::Standard);
+    assert_eq!(shown("system", None), Contrast::Standard, "no answer");
+    assert_eq!(shown("standard", Some(Asked::High)), Contrast::Standard);
+    assert_eq!(shown("high", Some(Asked::Standard)), Contrast::High);
 }
 
 /// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved
@@ -1184,6 +1301,19 @@ const LINUX_TYPES: &[(&str, &str)] = &[
     ("af", "application/x-affinity"),
     ("afdesign", "application/x-affinity"),
     ("afpub", "application/x-affinity"),
+    ("fh", "application/x-freehand"),
+    ("fh3", "application/x-freehand"),
+    ("fh4", "application/x-freehand"),
+    ("fh5", "application/x-freehand"),
+    ("fh7", "application/x-freehand"),
+    ("fh8", "application/x-freehand"),
+    ("fh9", "application/x-freehand"),
+    ("fh10", "application/x-freehand"),
+    ("fh11", "application/x-freehand"),
+    ("ft8", "application/x-freehand"),
+    ("ft9", "application/x-freehand"),
+    ("ft10", "application/x-freehand"),
+    ("ft11", "application/x-freehand"),
     ("dwg", "image/vnd.dwg"),
     ("dws", "image/x-dwg-standards"),
     ("dwt", "image/x-dwg-template"),

@@ -38,6 +38,8 @@ pub struct LoadOptions {
     /// PDF the reader opens that carries neither an editor's copy of its art nor a VectorCraft
     /// document and whose pages don't open as links ([`Self::text_as_for`]).
     pub text_as_default: Option<TextAs>,
+    /// Also apply the default to PDF pages imported from an .ai file.
+    pub text_as_default_for_ai: bool,
     /// A PDF's optional content groups become layers (else one layer per page, without the art
     /// that is off), and a PSD or PSB file's layers become layers (else its merged image opens).
     pub layers: bool,
@@ -72,6 +74,10 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The fonts the file's type uses that aren't installed are loaded from the Fonts folder next to
+    /// the file (`loadDocumentFonts`; see [`crate::cmd::documentfonts`]). Only opening a file reads
+    /// it.
+    pub load_document_fonts: bool,
     /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
     /// found from its folder.
     pub path: Option<String>,
@@ -88,6 +94,7 @@ impl Default for LoadOptions {
             grays: Grays::default(),
             text_as: TextAs::default(),
             text_as_default: None,
+            text_as_default_for_ai: false,
             layers: true,
             hidden_layers: false,
             layer_comp: None,
@@ -100,6 +107,7 @@ impl Default for LoadOptions {
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            load_document_fonts: false,
             path: None,
         }
     }
@@ -112,7 +120,7 @@ impl LoadOptions {
     /// is given), `layers` (true | false), `hiddenLayers` (true | false), `layerComp` (a layer comp's
     /// id, or its name), `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
-    /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
+    /// false), `loadDocumentFonts` (true | false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
         let pages = match p.get("pages").filter(|v| !v.is_null()).or_else(|| p.get("page").filter(|v| !v.is_null())) {
             None => None,
@@ -140,6 +148,10 @@ impl LoadOptions {
                 given_text_as.is_none().then_some(t)
             }
             None => None,
+        };
+        let text_as_default_for_ai = match p.get("textAsDefaultForAi").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "textAsDefaultForAi must be true or false"))?,
         };
         let layers = match p.get("layers").filter(|v| !v.is_null()) {
             None => true,
@@ -176,6 +188,10 @@ impl LoadOptions {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
+        let load_document_fonts = match p.get("loadDocumentFonts").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "loadDocumentFonts must be true or false"))?,
+        };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
         use vectorcraft_svg::ImportSizing;
         let svg_sizing = match text_param(p, "svgSizing", cmd)?.map(str::to_ascii_lowercase).as_deref() {
@@ -196,6 +212,7 @@ impl LoadOptions {
             grays,
             text_as,
             text_as_default,
+            text_as_default_for_ai,
             layers,
             hidden_layers,
             layer_comp,
@@ -209,6 +226,7 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            load_document_fonts,
             path: None,
         })
     }
@@ -217,10 +235,10 @@ impl LoadOptions {
     /// when the params gave none, `textAsDefault` for a PDF that carries neither an editor's copy of
     /// its art nor a VectorCraft document (`editor_copy`: Outlines would open it from its PDF content
     /// instead) and whose pages don't open as links (a linked page shows the file's own text). A `.ai`
-    /// or `.ait` file reads `textAs` only.
+    /// file can opt into the default for imported PDF pages; a `.ait` file reads `textAs` only.
     pub fn text_as_for(&self, format: &str, editor_copy: bool) -> TextAs {
         match self.text_as_default {
-            Some(t) if format == "pdf" && !editor_copy && !self.link_pages => t,
+            Some(t) if (format == "pdf" || (format == "ai" && self.text_as_default_for_ai)) && !editor_copy && !self.link_pages => t,
             _ => self.text_as,
         }
     }
@@ -316,11 +334,13 @@ fn import_error(e: PdfError) -> EngineError {
 /// Page `page` (0-based) of a PDF as a document of one artboard (its `o.crop` box) and one
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    let _fonts = super::load::own_fonts_only();
     vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
+    let _fonts = super::load::own_fonts_only();
     vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
@@ -352,10 +372,11 @@ pub fn pages_can_link(name: &str, bytes: &[u8]) -> bool {
 /// left with the gap a PDF's artboards open with, and a layer named after the page. On its trim box,
 /// a page shows its bleed box round the artboard, and the document's bleed is the pages' bleed (the
 /// widest on each side); the artboards are then the gap apart plus the bleed on both sides. The document opens
-/// in CMYK when most of the pages read in CMYK, unless `o.color_mode` names a mode. Refused without a
-/// path, for any other file, with a password (a linked page is read again without one), with
-/// `textAs: outlines` (a linked page shows the file's own type) and for a file over
-/// [`document::MAX_FILE`] → the document and the notes of reading its pages.
+/// in CMYK when most of the pages read in CMYK; the caller puts it in the mode `o.color_mode` names
+/// ([`super::load::ReadFile::finish_read`]). Refused without a path, for any other file, with a
+/// password (a linked page is read again without one), with `textAs: outlines` (a linked page shows
+/// the file's own type) and for a file over [`document::MAX_FILE`] → the document and the notes of
+/// reading its pages.
 pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     const C: &str = "document.open";
     let file = super::file_name(name);
@@ -470,9 +491,6 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
-    if let Some(mode) = o.color_mode.filter(|m| *m != doc.color_mode) {
-        super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, o.grays);
-    }
     Ok((doc, warnings))
 }
 
@@ -531,6 +549,7 @@ fn postscript_info(bytes: &[u8], p: &Value) -> Result<Value> {
     let info = json!({"width": page.width(), "height": page.height(), "rotation": 0, "boxes": {}});
     let mut out = json!({"pages": 1, "needsPassword": false, "pageInfo": [info]});
     if thumbnail_page(p, 1, "file")?.is_some() {
+        let _fonts = super::load::own_fonts_only();
         let doc = vectorcraft_eps::import_with(bytes, false).map_err(err)?.document;
         out["thumbnail"] = json!(thumbnail(&doc, p)?);
     }

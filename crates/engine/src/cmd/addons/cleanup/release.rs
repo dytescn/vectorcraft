@@ -291,10 +291,13 @@ impl<'a> Release<'a> {
                 self.node(d, Arc::clone(c), member, &mut kept)?;
             }
         }
-        if self.total() != before
-            && let Some(ch) = Arc::make_mut(&mut n).children_mut()
-        {
-            *ch = kept;
+        if self.total() != before {
+            let node = Arc::make_mut(&mut n);
+            remap_clip_paint(node, &self.left);
+            if let Some(ch) = node.children_mut() {
+                *ch = kept;
+            }
+            node.drop_marks_of_other_kinds();
         }
         out.push(n);
         Ok(())
@@ -328,6 +331,33 @@ impl<'a> Release<'a> {
     }
 }
 
+/// Transfer the exclusion of separated clipping paint in `node`, at any depth, to the objects `left` in
+/// its place.
+pub(super) fn remap_clip_paint(node: &mut Node, left: &HashMap<NodeId, Vec<NodeId>>) {
+    let Some(bounds) = node.clip_paint_bounds() else { return };
+    if !bounds.paint.iter().any(|id| left.contains_key(id)) {
+        return;
+    }
+    let mut sources = HashSet::new();
+    let mut replacements = HashSet::new();
+    let mut paint = Vec::new();
+    for id in bounds.paint.iter().copied().filter(|id| sources.insert(*id)) {
+        let parts = left.get(&id).map_or(std::slice::from_ref(&id), Vec::as_slice);
+        paint.extend(parts.iter().copied().filter(|id| replacements.insert(*id)));
+    }
+    if let Some(bounds) = node.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+        bounds.paint = paint;
+    }
+}
+
+/// The groups and layers at or above `ids` that keep separated clipping paint out of the bounds their
+/// effects measure ([`Node::clip_paint_bounds`]).
+pub(super) fn clip_paint_holders(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let around = ids.into_iter().filter_map(|id| d.ancestry(id)).flatten().filter(|id| seen.insert(*id));
+    around.filter(|id| d.node(*id).is_some_and(|n| n.clip_paint_bounds().is_some())).collect()
+}
+
 /// Whether shown artwork in `n` overlaps a locked artboard: a plain group that is not live
 /// ([`live`]) by its shown members, anything else by its own bounds.
 fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
@@ -341,7 +371,7 @@ fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
 }
 
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
-fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
+pub(super) fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|chain| {
         chain
             .windows(2)
@@ -455,6 +485,11 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     if run.total() == 0 {
         let ids: Vec<u64> = sel.objects.iter().map(|i| i.0).collect();
         return Ok(json!({ "scope": name, "ids": ids, "groups": 0, "clipGroups": 0, "compoundPaths": 0 }));
+    }
+    for holder in clip_paint_holders(&d, items.iter().map(|(id, _)| *id)) {
+        if let Some(node) = d.node_mut(holder) {
+            remap_clip_paint(node, &run.left);
+        }
     }
     d.insert_beside(items, true)?;
     let mut ids = vec![];

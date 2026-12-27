@@ -133,6 +133,12 @@ pub(super) struct Lines {
     hover: Option<Point>,
 }
 
+impl Lines {
+    pub(super) fn hover_ended(&mut self) {
+        self.hover = None;
+    }
+}
+
 /// What a press on a freeform annotator does.
 #[derive(Clone, Debug, PartialEq)]
 enum Grab {
@@ -204,9 +210,10 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
 }
 
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
-/// path of a selected member (where a click adds a point)?
+/// path of a selected member (where a click adds a point)? The art counts as painted: points sit
+/// on the fill also in Outline view, on a layer in Outline mode and with path-only selection.
 fn on_art(cx: &ToolContext, p: Point) -> bool {
-    super::gradient::selected_paint_at(cx, p).is_some()
+    super::gradient::selected_paint_at_painted(cx, p).is_some()
 }
 
 /// A live compound shape's filled area after combining its members' shape modes.
@@ -517,6 +524,48 @@ mod tests {
         assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count(), 1, "the spread circle");
     }
 
+    /// Also in Outline view, on a layer with Preview off and with path-only selection, a click
+    /// inside the fill adds a point in Points mode and extends the line in Lines mode, and the
+    /// rubber band follows the pointer over the fill. A click off the painted art still clears
+    /// the selection or ends the line.
+    #[test]
+    fn clicks_inside_the_fill_add_points_in_outline_view() {
+        let no_preview = |d: &mut Document| {
+            let l = d.layers[0].id;
+            if let vectorcraft_doc::NodeKind::Layer { preview, .. } = &mut d.node_mut(l).unwrap().kind {
+                *preview = false;
+            }
+        };
+        let add = |x: f64, y: f64, line: bool| Action::Exec("paint.freeform.addPoint".into(), json!({"at": [x, y], "line": line, "stroke": false}));
+        for (outline, path_only) in [(true, false), (false, true), (false, false)] {
+            let case = format!("outline {outline}, path only {path_only}");
+            let (mut d, s) = doc(FreeformMode::Points);
+            no_preview(&mut d);
+            let p = paint();
+            let mut cx = cx(&d, &s, &p);
+            (cx.outline, cx.path_only, cx.type_path_only) = (outline, path_only, path_only);
+            let mut t = GradientTool::default();
+            cx.freeform_point = Some(2);
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, false)], "{case}");
+            assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
+            // Lines mode: a line starts at the selected point, the rubber band follows the
+            // pointer over the fill and a click there extends the line.
+            let (mut d, s) = doc(FreeformMode::Lines);
+            no_preview(&mut d);
+            let mut cx = crate::testutil::cx(&d, &s, &p);
+            (cx.outline, cx.path_only, cx.type_path_only) = (outline, path_only, path_only);
+            cx.freeform_point = Some(2);
+            let mut t = GradientTool::default();
+            assert!(click(&mut t, &cx, 150.0, 180.0).is_empty(), "{case}");
+            t.pointer(&cx, &ev(PointerKind::Move, 140.0, 150.0));
+            let dashed = t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
+            assert_eq!(dashed, 2, "the rubber band and the spread ring, {case}");
+            assert_eq!(click(&mut t, &cx, 140.0, 150.0), vec![add(140.0, 150.0, true)], "{case}");
+            assert_eq!(click(&mut t, &cx, 400.0, 400.0), vec![select(None)], "{case}");
+            assert!(!t.claims_key(&cx, ToolKey::Escape), "off the painted art the line ended, {case}");
+        }
+    }
+
     #[test]
     fn lines_mode_joins_new_points_and_drags_move_points() {
         let (d, s) = doc(FreeformMode::Lines);
@@ -558,6 +607,11 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
         let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
         assert_eq!(dashed(&t, &cx), 2, "the rubber band and the selected point's spread ring");
+        t.hover_ended(&cx);
+        assert_eq!(dashed(&t, &cx), 1, "leaving the canvas hides only the rubber band");
+        assert!(t.claims_key(&cx, ToolKey::Escape), "the unfinished line stays open");
+        t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
+        assert_eq!(dashed(&t, &cx), 2, "the rubber band returns with the pointer");
         // A click inside the object extends the line.
         assert_eq!(click(&mut t, &cx, 170.0, 160.0), vec![add(170.0, 160.0, true)]);
         // Escape ends the line: the next click starts another.

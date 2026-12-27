@@ -16,7 +16,7 @@ pub(super) struct Pending {
     pub(super) key: CacheKey,
     pub(super) shapes: Vec<po::Shape>,
     outlines: Vec<PathData>,
-    done: Receiver<BuilderMap>,
+    pub(super) done: Receiver<BuilderMap>,
 }
 
 /// The planar map of the current selection, cached by document identity, revision, selection and
@@ -71,8 +71,9 @@ fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<
         // The sender goes first, so the count comes after the result or the build's failure.
         #[cfg(test)]
         let (_tell, tx) = (tell, tx);
+        let map = build_map(shapes, live, gap);
         // The tool may have dropped the receiver meanwhile (another tool, another selection).
-        let _ = tx.send(build_map(shapes, live, gap));
+        let _ = tx.send(map);
     });
     spawned.is_ok().then_some(done)
 }
@@ -90,6 +91,14 @@ impl RegionCache {
 
     pub(super) fn key_for(cx: &ToolContext, open_filled_as_closed: bool) -> CacheKey {
         (cx.doc as *const Document as usize, cx.revision, cx.selection.objects.clone(), open_filled_as_closed)
+    }
+
+    /// Is the map the one for the document's revision and the selection of `cx`? Also in a copy of
+    /// the document at that revision (a save stamps its dates on a copy).
+    pub(super) fn is_current(&self, cx: &ToolContext, open_filled_as_closed: bool) -> bool {
+        self.key
+            .as_ref()
+            .is_some_and(|(_, revision, ids, closed)| (*revision, *closed) == (cx.revision, open_filled_as_closed) && *ids == cx.selection.objects)
     }
 
     /// The inputs of the selection's map, back → front, and their drawn outlines (Shape Builder

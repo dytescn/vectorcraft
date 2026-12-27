@@ -39,13 +39,17 @@ pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
 
 /// The presets, the built-in ones first.
 fn rows(app: &VectorcraftApp) -> Vec<ManagerRow> {
-    let built_ins = FlattenOptions::PRESETS.len();
-    app.session.flattener_presets().iter().enumerate().map(|(i, preset)| ManagerRow::new(preset.name.clone(), i < built_ins)).collect()
+    FlattenOptions::builtin_presets()
+        .into_iter()
+        .map(|preset| ManagerRow::new(preset.name, true))
+        .chain(app.session.prefs.flattener_presets.iter().map(|preset| ManagerRow::new(preset.name.as_str(), false)))
+        .collect()
 }
 
 /// The stored preset `name`.
 fn stored(app: &VectorcraftApp, name: &str) -> Value {
-    let found = app.session.flattener_presets().into_iter().find(|preset| preset.name == name);
+    let built_ins = FlattenOptions::builtin_presets();
+    let found = built_ins.iter().chain(&app.session.prefs.flattener_presets).find(|preset| preset.name == name);
     found.and_then(|preset| serde_json::to_value(preset).ok()).unwrap_or_default()
 }
 
@@ -185,22 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn saved_presets_persist_with_the_ui_state_and_preferences_still_apply() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("flattener.presets.save", json!({"name": "Kept", "lineArtPpi": 600})).unwrap();
-        // Preferences OK with saved presets around (they aren't preference fields).
-        app.run("edit.preferences", json!({})).unwrap();
-        crate::prefs_dialog::confirm(&mut app).unwrap();
-        crate::prefs_dialog::snapshot(&mut app);
-        let saved = serde_json::to_vec(&app.ui).unwrap();
-        let mut back = VectorcraftApp::new(Session::new(), Default::default());
-        back.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
-        crate::prefs_dialog::restore(&mut back);
-        assert_eq!(back.session.prefs.flattener_presets, app.session.prefs.flattener_presets);
-        assert_eq!(back.session.flatten_options(&json!({"preset": "Kept"})).unwrap().line_art_ppi, 600.0);
-    }
-
-    #[test]
     fn import_and_export_go_through_files() {
         let dir = std::env::temp_dir().join(format!("vc-flattener-ui-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -214,7 +202,8 @@ mod tests {
         open(&mut app, Some("Mine"));
         press(&mut app, ManagerAction::Export);
         // The save panel suggests the preset's name.
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Mine.vcflattener"));
+        let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();
+        assert!(crate::io::has_dated_settings_filename(&suggested, "Mine", "vcflattener"), "{suggested}");
         // The answered save panel writes the file in the next frame.
         picker.answer_saved(&file, None);
         frame(&mut app);

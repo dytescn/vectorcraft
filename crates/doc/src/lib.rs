@@ -8,15 +8,24 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub mod stroke_geometry;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
+pub mod brush_room;
 pub mod cancel;
+pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
 pub mod corners;
+pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
@@ -25,6 +34,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -38,18 +48,22 @@ mod symbol_nine_slice;
 pub mod symbol_overrides;
 mod symbol_pixel_aligned;
 mod symbol_registration;
-pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
+mod symbol_variants;
+pub use inline::{InlineBounds, InlineMeasured, InlinePass, InlinePlacement, MAX_INLINE_DEPTH, SYMBOL_HALF, SYMBOL_SIZES};
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    EditedNineSlice, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS, SYMBOL_NINE_SLICE,
-    SymbolNineSlice, charge_symbol_art,
+    EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art, keeps_slices,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
+pub use symbol_variants::{SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, name_template_sources, name_template_sources_in};
+pub mod action_studio;
 pub mod links;
 pub mod live;
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
 pub mod marks;
 mod mem;
@@ -59,17 +73,20 @@ mod nearest;
 pub use nearest::NearestFinder;
 pub mod node;
 pub mod objects_on_path;
+pub mod open_fills;
 pub mod orient;
 pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, bilevel_coverage, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, ImageObjectSample, MAX_RASTER_ALLOC, NotCmyk, PixelPick, bilevel_coverage, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
 pub mod profiles;
+mod pucker_bloat;
 pub mod puppet;
+pub mod random_transform;
 pub mod range;
 pub mod rastersettings;
 mod reach;
@@ -80,8 +97,10 @@ pub mod repeater_radial;
 pub mod repeater_recursion;
 pub mod repeater_scatter;
 pub mod repeater_shapes;
+pub mod repeater_sources;
 pub mod repeater_template;
 pub mod resample;
+pub mod segment_length;
 pub mod selection;
 pub mod separated;
 pub mod setup;
@@ -91,10 +110,10 @@ pub mod source_icc;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::SymbolBoxes;
+pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
-pub use symbols::symbols_read;
+pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 pub mod trace;
 pub mod twist;
@@ -110,7 +129,8 @@ pub(crate) mod skip;
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
-    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start,
+    PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer, WidthProfile, miter_limit_in_range,
+    normalize_profile_start, stroke_width_in_range,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -120,28 +140,35 @@ pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use document::owns_members_appearance;
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
-    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SeriesPaint, TickLength,
-    ValueAxisSide,
+    LabelStyles, MAX_FILLED_LINE_WIDTH, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PiePosition, PieSort, SERIES_GRAYS,
+    SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide, default_gray, default_series_color,
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
-pub use live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, MeshPoint};
+pub use live::{
+    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
+    GradientMesh, MeshPoint,
+};
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
-pub use node::Scaling;
 pub use node::changed_nodes;
-pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
+pub use node::ellipse_arc_with_anchors;
+pub use node::{
+    BentType, ClipPaintBounds, Extras, ExtrasMut, ImageMarks, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId,
+    NodeKind, OpacityMask, ShapeSource,
+};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
+pub use node::{RepeaterExtent, Scaling};
 pub use orient::OrientedBox;
-pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
+pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, StandIn, TileType};
 pub use perspective::PerspectiveAttachment;
 pub use placed_document::{PageBox, PlacedDocument};
 pub use profiles::ColorProfiles;
 pub use puppet::{PuppetPin, PuppetPins};
 pub use rastersettings::{RasterColorModel, RasterEffectsSettings};
 pub use selection::{AnchorRef, SegmentRef, Selection, SymbolPart};
-pub use setup::{Background, DocSetup, ExportText, GridSize, Quotes};
+pub use setup::{Background, DocSetup, ExportText, GridSize, QuoteContext, Quotes};
 pub use slices::{CellAlign, CellVAlign, Slice, SliceArea, SliceKind, SliceOptions, SliceSource};
 pub use style_libs::StyleLibrary;
 pub use text::FontHeightReference;
@@ -152,11 +179,13 @@ pub use text::WarichuAlign;
 pub use text::{
     AreaFit, AreaOptions, Burasagari, CharAlign, CharPosition, CharStyle, Composer, Digits, FILE_FONT_MIME, FileFont, FileFontFace, FileFonts,
     FirstBaseline, HyphenationOptions, InlineArt, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LeadingModel, Mojikumi, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
-    TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
+    ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, SourceLines, TabAlign, TabStop, TextFlow,
+    TextKind, TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
-pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
-pub use trace::{TraceMade, TraceView};
+pub use text::{
+    CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
+};
+pub use trace::{TRACE_NAME, TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
 
@@ -168,6 +197,8 @@ mod artboard;
 mod canvas_range;
 mod document;
 mod document_ext;
+mod materials;
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;
@@ -180,6 +211,7 @@ mod units;
 #[doc(hidden)]
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
+pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
 #[cfg(test)]
 use document_ext::free_id;
@@ -190,7 +222,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
@@ -204,7 +236,10 @@ pub struct SvgSourceId {
 
 /// The ink conversion applied to generated brush art in a prepared print plate.
 #[derive(Clone)]
-pub struct BrushPlate(Arc<BrushPlateData>);
+pub struct BrushPlate {
+    data: Arc<BrushPlateData>,
+    spot_ink: bool,
+}
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
@@ -225,15 +260,28 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, postscript: false };
+        Self { data: Arc::new(data), spot_ink: false }
+    }
+
+    /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
+    /// ink takes ([`inks::tree_blends_on_spot_ink`]).
+    #[must_use]
+    pub fn on_spot_ink(self, spot_ink: bool) -> Self {
+        Self { spot_ink, ..self }
+    }
+
+    /// Whether this is a spot ink's plate ([`Self::on_spot_ink`]).
+    pub fn is_spot_ink(&self) -> bool {
+        self.spot_ink
     }
 
     pub fn source_symbol_art(&self, name: &str) -> Option<&Node> {
-        self.0.symbols.get(name).map(Arc::as_ref)
+        self.data.symbols.get(name).map(Arc::as_ref)
     }
 
     pub fn has_source_symbols(&self) -> bool {
-        !self.0.symbols.is_empty()
+        !self.data.symbols.is_empty()
     }
 
     /// Keep a converter for brush artwork drawn on PostScript plates.
@@ -242,19 +290,20 @@ impl BrushPlate {
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        Self(Arc::new(BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true }))
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, postscript: true };
+        Self { data: Arc::new(data), spot_ink: false }
     }
 
     pub fn is_postscript(&self) -> bool {
-        self.0.postscript
+        self.data.postscript
     }
 
     pub fn discards_white(&self, paint: &vectorcraft_color::Paint) -> bool {
-        self.0.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
+        self.data.discard_white.as_ref().is_some_and(|policy| policy.discards(paint))
     }
 
     pub fn convert(&self, piece: &mut Node) {
-        (self.0.convert)(piece);
+        (self.data.convert)(piece);
     }
 }
 
@@ -266,7 +315,7 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.data, &other.data) && self.spot_ink == other.spot_ink
     }
 }
 
@@ -280,6 +329,9 @@ pub struct Document {
     pub template: bool,
     #[serde(default)]
     pub units: Unit,
+    /// Optional measurement defaults for new dimensions in this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_measurement: Option<dimension::DimensionMeasurement>,
     /// The rulers' zero point in document coordinates. Moving it changes measurements, never art.
     #[serde(default, skip_serializing_if = "skip::is_default")]
     pub ruler_origin: Point,
@@ -294,6 +346,14 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// The implicit Normal character fill. An absent value is the original RGB black.
+    /// Keep the actual color across non-converting color-mode changes and convert it with the art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_char_default_color: Option<vectorcraft_color::Color>,
+    /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
+    /// as before.
+    #[serde(default, skip_serializing_if = "skip::is_default")]
+    pub canvas: CanvasKind,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
@@ -306,6 +366,9 @@ pub struct Document {
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
+    /// Materials available in this document. Applied surfaces are copied into the 3D effect.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "materials::read_materials")]
+    pub materials: Shared<Vec<MaterialPreset>>,
     /// Character styles (besides the built-in [Normal Character Style], which may be redefined here).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub char_styles: Shared<Vec<TextStyleDef>>,
@@ -319,6 +382,9 @@ pub struct Document {
     /// name. A paragraph using one holds a copy of it ([`ParaStyle::kinsoku_set`]).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "text::read_kinsoku_sets")]
     pub kinsoku_sets: Shared<Vec<KinsokuSet>>,
+    /// Named Mojikumi sets defined in this document, including sets with no current paragraph.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
+    pub mojikumi_sets: Shared<Vec<MojikumiSet>>,
     /// Threaded text: area-type frames one story flows through, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_threads: Vec<Vec<NodeId>>,
@@ -367,6 +433,9 @@ pub struct Document {
     /// Foreign data preserved on round-trip.
     #[serde(default, skip_serializing_if = "skip::is_empty_map")]
     pub unknown: Shared<serde_json::Map<String, serde_json::Value>>,
+    /// Named Repeater geometry saved with this drawing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_styles: Shared<std::collections::BTreeMap<String, repeater::RepeaterGrid>>,
     /// Transparency panel → Page Isolated Blending: the page is an isolated transparency group,
     /// so top-level blend modes don't blend with what lies under the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -411,6 +480,12 @@ pub struct Document {
     /// kept them in `unknown`, see [`Document::migrate_color_profiles`]).
     #[serde(default, skip_serializing_if = "ColorProfiles::is_empty")]
     pub color_profiles: ColorProfiles,
+    /// The profiles in [`Document::color_profiles`] that the file the document was read from
+    /// carried ([`vectorcraft_color::cms::register_document_icc`]): their bytes stay available
+    /// while the document or a copy of it lives. Runtime state, never saved as such (a native save
+    /// embeds the bytes of the profiles the document is tagged with).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
     /// File → Export for Screens: the settings it last exported with (`document.exportForScreens`
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
@@ -466,6 +541,18 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The font names, each with the style asked for, that the document's type still has as its file
+    /// gave them because the installed fonts were not cataloged yet: they become a family and a
+    /// style once they are. Copies of the document carry them, the undo history's included. Never
+    /// saved.
+    #[serde(skip)]
+    pub unresolved_fonts: BTreeSet<(String, String)>,
+    /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
+    /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
+    /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo
+    /// history's included. Never saved.
+    #[serde(skip)]
+    pub plugins_evaluated: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.
@@ -491,9 +578,20 @@ pub struct Document {
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
+    /// The Template Repeaters whose sources the current edit checked
+    /// ([`Document::recheck_template_sources`]): never saved.
+    #[serde(skip)]
+    checked_templates: document::CheckedTemplates,
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,
+    /// The objects as Don't Fill Open Paths draws them ([`Document::with_open_fills_hidden`]): a
+    /// cache, never saved.
+    #[serde(skip)]
+    open_fill_cache: open_fills::OpenFillCache,
+    /// This is a document as [`Document::with_open_fills_hidden`] gives it. Never saved.
+    #[serde(skip)]
+    open_fills_hidden: bool,
     /// The symbols that show themselves inline ([`Document::inline_art_bounds`]): a cache, never
     /// saved.
     #[serde(skip)]
@@ -504,9 +602,19 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// The links given to objects while the document is open: one linked by a command, a copy of a
+    /// linked object ([`Document::set_fresh_id`]), or one whose file was read again since the document
+    /// was read. Any other object has the link it holds. Undo brings back the links of the document it
+    /// brings back. Never saved.
+    #[serde(skip)]
+    pub link_given: links::LinksGiven,
     /// Verified placed art kept alive by an output document and its copies, never saved.
     #[serde(skip)]
     prepared_placed: Arc<BTreeMap<String, Arc<placed_document::ReadDocument>>>,
+    /// For the document of a placed file's read that leaves out template sublayers: the document
+    /// and art with them ([`Document::keep_editable_read`]), never saved.
+    #[serde(skip)]
+    editable_read: Option<placed_document::EditableRead>,
     /// Image keys of placements replaced by their saved previews for output, never saved.
     #[serde(skip)]
     placed_preview_keys: BTreeSet<String>,

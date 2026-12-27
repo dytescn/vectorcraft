@@ -4,8 +4,7 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::tests::panel_harness::Panel;
 
-/// Send to Back in the Object menu.
-const SEND_TO_BACK: &str = "object.arrange.sendToBack";
+include!("../../../tests/support/panels/properties/quick_actions/tests.rs");
 
 /// An app with a blank document.
 fn new_app() -> VectorcraftApp {
@@ -25,6 +24,39 @@ fn front_rect(app: &mut VectorcraftApp) -> (Value, Value) {
     let front = rect(app, 40.0);
     app.run("select.set", json!({"ids": [front]})).unwrap();
     (back, front)
+}
+
+#[test]
+fn unchanged_quick_actions_share_the_list_until_art_changes() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let first = super::super::shown_quick_actions(&mut app);
+    let repeated = super::super::shown_quick_actions(&mut app);
+    assert!(std::sync::Arc::ptr_eq(&first, &repeated));
+    rect(&mut app, 100.0);
+    let changed = super::super::shown_quick_actions(&mut app);
+    assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+}
+
+/// Fonts loaded or scanned while the selection stays keep the list for a path and for type, and listing it again
+/// gives the same actions. A composite font lent to this thread changes the layout inputs here and on no other thread.
+#[test]
+fn a_font_change_keeps_the_quick_actions_list() {
+    let mut app = new_app();
+    let path = rect(&mut app, 20.0);
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    for (kind, id) in [("path", path), ("type", text)] {
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let first = super::super::shown_quick_actions(&mut app);
+        assert!(!first.is_empty(), "{kind}: the selection offers Quick Actions");
+        let font = vectorcraft_doc::CompositeFont::new("Quick Actions Composite", "Source Sans 3", "Regular");
+        let inputs = vectorcraft_text::layout_inputs();
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(std::slice::from_ref(&font));
+        assert_ne!(vectorcraft_text::layout_inputs(), inputs, "{kind}: the lent font changes the layout inputs");
+        let kept = super::super::shown_quick_actions(&mut app);
+        assert!(std::sync::Arc::ptr_eq(&first, &kept), "{kind}: the list is kept when the fonts change");
+        assert_eq!(shown(&mut app), kept.to_vec(), "{kind}: listing again gives the same actions");
+    }
 }
 
 /// Places a PDF of two rectangles and returns the folder that keeps the link available.
@@ -439,6 +471,19 @@ fn smart_punctuation_is_listed_for_selected_type() {
     assert!(!lists_smart_punctuation(&mut app));
 }
 
+/// The More Quick Actions menu offers Bold, Italic and Other… (Size) for selected type, though with no type selected
+/// they set new type.
+#[test]
+fn bold_italic_and_other_size_are_listed_for_selected_type() {
+    let mut app = new_app();
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    for id in ["type.bold", "type.italic", "type.highlightFontSize"] {
+        assert!(more.iter().any(|m| m["command"] == id), "{id}");
+    }
+}
+
 /// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
 #[test]
 fn inline_symbol_needs_a_text_edit_and_a_symbol() {
@@ -452,8 +497,7 @@ fn inline_symbol_needs_a_text_edit_and_a_symbol() {
     app.run(ADD, json!({"command": inline})).unwrap();
     // Call the listing directly so the command counter stays the same between calls.
     let lists_inline = |app: &mut VectorcraftApp| list(app).unwrap()["more"].as_array().unwrap().iter().any(|row| row["command"] == inline);
-    let pinned_enabled =
-        |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).into_iter().find(|action| action.id == inline).unwrap().enabled;
+    let pinned_enabled = |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).iter().find(|action| action.id == inline).unwrap().enabled;
     assert!(!lists_inline(&mut app));
     assert!(!pinned_enabled(&mut app));
 
@@ -538,7 +582,8 @@ fn envelope_edit_labels_follow_the_edit_mode() {
         let listed = list(app).unwrap();
         let more = listed["more"].as_array().unwrap();
         assert!(more.iter().any(|row| row["command"] == edit && row["label"] == label), "{more:?}");
-        let button = super::super::shown_quick_actions(app).into_iter().find(|action| action.id == edit).unwrap();
+        let buttons = super::super::shown_quick_actions(app);
+        let button = buttons.iter().find(|action| action.id == edit).unwrap();
         assert_eq!(button.label, format!("Envelope Distort: {label}"));
     };
     check_labels(&mut app, "Edit Contents");
@@ -809,31 +854,21 @@ fn bad_calls_change_nothing() {
     assert_eq!(app.run(RESET, json!({"kind": "path"})).unwrap(), json!({"kind": "path", "reset": true}));
 }
 
-/// Saved Quick Actions read leniently: an unknown kind, a list that is not one, commands that are not text, repeated
-/// commands and the rest of the preferences. A list with no command that reads is left out, and an empty one is kept.
+/// A saved button for the snapping presets' read-only Custom row is dropped and can't be added again. The rows that
+/// apply a preset stay, and a list that held only the Custom row reads as an empty one.
 #[test]
-fn saved_quick_actions_read_what_they_can() {
-    let saved = json!({"quick_actions": {
-        "path": ["object.lock", 7, "object.lock", "", SEND_TO_BACK],
-        "group": "object.group",
-        "shape": ["object.lock"],
-        "type": [7, null, ""],
-        "blend": [],
-    },"recent_fonts": ["Inter"]});
-    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
-    assert_eq!(read.recent_fonts, vec!["Inter".to_string()], "the rest still reads");
+fn a_saved_custom_snapping_preset_is_dropped() {
+    const CUSTOM: &str = r#"view.snappingPreset {"preset":"custom"}"#;
+    const GRID: &str = r#"view.snappingPreset {"preset":"grid"}"#;
+    let saved = json!({"quick_actions": {"path": [GRID, CUSTOM, SEND_TO_BACK], "group": [CUSTOM]}});
+    let mut app = new_app();
+    app.ui = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
     let expected: BTreeMap<String, Vec<String>> =
-        [("blend".to_string(), vec![]), ("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
-    assert_eq!(read.quick_actions, expected);
-}
-
-/// A saved list of 65 distinct commands keeps its first 64 in order.
-#[test]
-fn saved_quick_actions_keep_the_first_64_commands() {
-    let ids: Vec<_> = (0..65).map(|i| format!("command.{i}")).collect();
-    let saved = json!({"quick_actions": {"path": ids}});
-    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
-    assert_eq!(read.quick_actions["path"].as_slice(), &ids[..64]);
+        [("group".to_string(), vec![]), ("path".to_string(), vec![GRID.to_string(), SEND_TO_BACK.to_string()])].into();
+    assert_eq!(app.ui.quick_actions, expected);
+    front_rect(&mut app);
+    assert!(app.run(ADD, json!({"command": CUSTOM})).is_err());
+    assert_eq!(app.ui.quick_actions, expected, "a refused button changes nothing");
 }
 
 /// The More Quick Actions menu lists Flatten Transparency and Graph Design for a selected path.

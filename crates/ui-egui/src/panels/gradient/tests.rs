@@ -10,6 +10,8 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
+include!("../../tests/support/panels/gradient/tests.rs");
+
 #[test]
 fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let mut rig = Rig::new(app(json!({"gradient": {}})));
@@ -21,6 +23,21 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     let paint = current(&rig.app()).unwrap().contour().unwrap();
     assert_eq!(paint.direction, ContourDirection::Outward);
     assert!(rig.number("Distance").is_some());
+}
+
+/// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
+/// type and settings, and the type leaves the row once the art has another one.
+#[test]
+fn a_contour_gradient_shows_its_type_while_the_type_is_not_offered() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour", "contour": {"distance": 14.0}}})));
+    assert!(!rig.app().session.prefs.show_contour_gradient);
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!(on(&rig, "Contour Gradient"), Some(Mixed::Same(true)));
+    assert_eq!(on(&rig, "Linear Gradient"), Some(Mixed::Same(false)));
+    assert!(rig.fixture.by_label("Distance").is_some());
+    rig.click("Linear Gradient");
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Linear));
+    assert!(rig.fixture.by_label("Contour Gradient").is_none());
 }
 
 #[test]
@@ -187,17 +204,6 @@ fn a_gradient_saved_as_a_swatch_keeps_its_stops_models_in_a_cmyk_document() {
     save_to_swatches(&mut app, &g).unwrap();
     let Some(Paint::Gradient(saved)) = app.session.doc().unwrap().doc.swatches.last().map(|w| w.paint.clone()) else { panic!("a gradient swatch") };
     assert_eq!(colors(&saved), colors(&g));
-}
-
-// ---------- framework fixture ----------
-
-/// A selected rectangle filled with `fill` (`paint.setFill` params).
-fn app(fill: Value) -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-    app.run("paint.setFill", fill).unwrap();
-    app
 }
 
 // These regressions drive the full panel across gesture frames to check commits, cancellation,
@@ -837,6 +843,196 @@ fn a_selected_diamond_shows_and_sets_its_midpoint_in_location() {
     assert_eq!(rig.app().session.selected_stop(), Some(0));
     assert_eq!(rig.app().session.selected_gradient_midpoint(), None);
     assert_eq!(rig.number("Location"), Some(0.0), "the stop's location again");
+}
+
+/// The first stop's midpoint, in percent.
+fn first_midpoint(rig: &Rig) -> f64 {
+    f64::from(fill(&rig.app()).gradient.stops[0].midpoint) * 100.0
+}
+
+/// The range of the field named `label`.
+fn field_range(rig: &Rig, label: &str) -> Option<std::ops::RangeInclusive<f64>> {
+    rig.fixture.tree().numeric_of(rig.target(label).node).map(|n| n.range)
+}
+
+/// A Location typed key by key for a selected diamond keeps its text: "6", outside the midpoint range, shows the
+/// midpoint at 13 % while the text stays "6", so "60" moves the midpoint to 60 %, and Enter keeps 60 % as one undo
+/// step with the diamond still selected.
+#[test]
+fn a_midpoint_location_typed_key_by_key_ends_at_the_typed_value() {
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let field = rig.target("Location");
+    rig.fixture.click(&field).key(Key::A, Modifiers::COMMAND).type_text("6").settle();
+    assert_eq!(rig.text("Location").as_deref(), Some("6 %"), "the field keeps the typed 6");
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "\"6\" shows the midpoint at its 13 % end");
+    rig.fixture.type_text("0").settle();
+    assert!((first_midpoint(&rig) - 60.0).abs() < 1e-3, "\"60\" moves the midpoint to 60 %");
+    rig.fixture.key(Key::Enter, Modifiers::NONE).settle();
+    let midpoint = fill(&rig.app()).gradient.stops[0].midpoint;
+    assert!((midpoint - 0.6).abs() < 1e-6, "Enter writes 60 %: {midpoint}");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the diamond stays selected");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the typed Location is one undo step");
+    assert_eq!(rig.number("Location"), Some(60.0));
+}
+
+#[test]
+fn a_stop_location_typed_key_by_key_commits_when_another_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.3, "color": "#808080"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Color stop 2 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[1].offset = 0.06;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews 6%");
+    panel.type_text("0");
+    expected[1].offset = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 3 of 3");
+    assert_eq!(panel.app().session.selected_stop(), Some(2));
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed location");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original stops");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_midpoint_location_typed_key_by_key_commits_when_a_stop_is_clicked() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    panel.click("Midpoint 1");
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0));
+    let original = fill(&panel.app()).gradient.stops;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    panel.click_role("Location", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("6");
+    let mut expected = original.clone();
+    expected[0].midpoint = 0.13;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the first key previews the lower midpoint limit");
+    panel.type_text("0");
+    expected[0].midpoint = 0.6;
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the second key previews 60%");
+    assert!(panel.app().session.in_interaction(), "typing opens a preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+
+    panel.click("Color stop 2 of 2");
+    assert_eq!(panel.app().session.selected_stop(), Some(1));
+    assert_eq!(panel.app().session.selected_gradient_midpoint(), None);
+    assert_eq!(fill(&panel.app()).gradient.stops, expected, "the click keeps the typed midpoint");
+    assert!(!panel.app().session.in_interaction(), "the marker click closes the Location preview");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&panel.app()).gradient.stops, original, "one Undo restores the original midpoint");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Location typed for a diamond and left unfinished by a click on a stop of the ramp keeps its value on that
+/// diamond's midpoint (a value outside the midpoint range at its nearer end), one Undo puts it back, and the stop takes
+/// the selection. Escape instead puts the midpoint back and records nothing.
+#[test]
+fn a_typed_midpoint_location_commits_when_a_stop_is_clicked() {
+    for (typed, expected) in [("60", 60.0), ("5", 13.0), ("1", 13.0)] {
+        let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+        let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+        rig.click("Midpoint 1");
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        rig.type_unfinished("Location", typed);
+        rig.click("Color stop 2 of 2");
+        assert!((first_midpoint(&rig) - expected).abs() < 1e-3, "{typed} leaves the midpoint at {expected} %");
+        assert_eq!(fill(&rig.app()).gradient.stops[1].offset, 1.0, "the clicked stop keeps its location after {typed}");
+        assert_eq!(rig.app().session.selected_stop(), Some(1), "the clicked stop is selected after {typed}");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert!((first_midpoint(&rig) - 30.0).abs() < 1e-3, "one Undo puts the midpoint back at 30 % after {typed}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "{typed} was one undo step");
+    }
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    rig.type_unfinished("Location", "5");
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "the typed 5 shows the midpoint at 13 %");
+    rig.fixture.key(Key::Escape, Modifiers::NONE).settle();
+    rig.click("Color stop 2 of 2");
+    assert!((first_midpoint(&rig) - 30.0).abs() < 1e-3, "Escape puts the midpoint back at 30 %");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "Escape records no undo step");
+}
+
+/// With a diamond selected, Location takes the midpoint range: a value typed outside 13 % to 87 % goes to the nearer
+/// end and the field shows the value written. With a stop selected, Location takes 0 % to 100 % again, so a typed
+/// 5 moves the stop to 5 %.
+#[test]
+fn a_midpoint_location_outside_its_range_goes_to_the_nearer_end() {
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff", "midpoint": 0.3},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 1, "color": "#000000"}
+    ]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    rig.click("Midpoint 1");
+    assert_eq!(field_range(&rig, "Location"), Some(13.0..=87.0), "a diamond's Location takes the midpoint range");
+    for (typed, end) in [("5", 13.0), ("95", 87.0)] {
+        rig.type_into("Location", typed);
+        assert!((first_midpoint(&rig) - end).abs() < 1e-3, "{typed} gives {end} %");
+        assert_eq!(rig.number("Location"), Some(end), "the field shows {end} % after {typed}");
+    }
+    rig.click("Color stop 2 of 3");
+    assert_eq!(field_range(&rig, "Location"), Some(0.0..=100.0), "a stop's Location takes 0 % to 100 %");
+    rig.type_into("Location", "5");
+    let offsets: Vec<f64> = fill(&rig.app()).gradient.stops.iter().map(|s| percent(s.offset)).collect();
+    assert_eq!(offsets, [0.0, 5.0, 100.0], "the stop moves to 5 %");
+}
+
+/// A diamond dragged on the ramp past the midpoint range stops at 13 %, where the ramp draws it, and dragged back
+/// inside it in the same gesture lands where the pointer is, as one undo step.
+#[test]
+fn a_diamond_dragged_past_its_range_follows_the_pointer_back() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.5}, {"offset": 1, "color": "#000000"}]);
+    let mut rig = Rig::new(app(json!({"gradient": {"stops": stops}})));
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let (left, right) = (rig.at("Color stop 1 of 2"), rig.at("Color stop 2 of 2"));
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    let past = pos2(left.x + (right.x - left.x) * 0.06, from.y);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(past)]);
+    rig.fixture.settle();
+    assert!((first_midpoint(&rig) - 13.0).abs() < 1e-3, "the midpoint stops at 13 %");
+    let shown = (rig.at("Midpoint 1").x - left.x) / (right.x - left.x);
+    assert!((shown - 0.13).abs() < 0.01, "the ramp draws the diamond at 13 %, where the midpoint is: {shown}");
+    let back = pos2(left.x + (right.x - left.x) * 0.3, from.y);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(back)]);
+    rig.fixture.frame(vec![button(back, false)]);
+    rig.fixture.settle();
+    assert!((first_midpoint(&rig) - 30.0).abs() < 2.0, "the diamond follows the pointer back to about 30 %: {}", first_midpoint(&rig));
+    assert!(!rig.app().session.in_interaction(), "the drag's preview ends on release");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
 }
 
 /// With a part of a symbol instance's art picked, `gradient.selectMidpoint` refuses, so the ramp shows no diamond to
@@ -1621,12 +1817,41 @@ fn a_location_gesture_keeps_a_neighbor_changed_while_it_runs() {
 /// The Color chip opens the stop a Location scrub is moving, even when it is activated before the scrub ends.
 #[test]
 fn the_color_chip_opens_the_stop_a_location_scrub_moves() {
-    let mut rig = rig_with_stop(&four_stops(), 1);
+    // The popover opens, and selects its stop, only in an app with a window.
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let mut rig = Rig::new(app);
     let at = rig.at("Location");
     rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
     let chip = rig.target("Edit the stop");
     rig.fixture.access(AccessActionKind::Click, &chip).settle();
     assert_eq!(rig.app().session.selected_stop(), Some(2), "the chip selects the moved stop for its popover");
+}
+
+/// The stop popover opened on the neighbor of a stop that a Location gesture moved keeps that neighbor selected, also
+/// when another edit wrote to the gesture's preview, and the gesture's later events change nothing.
+#[test]
+fn the_popover_keeps_its_stop_after_another_edit_continues_a_location_gesture() {
+    let mut app = crate::testing::windowed(app(json!({"gradient": {"stops": four_stops()}})));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let recolored = json!([
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(app.session.shown_stop(), Some(2), "the other edit keeps the gray stop where the gesture moved it");
+    gradient_stop::open_at(&mut app, 1, Anchor::Opener(egui::Rect::from_min_size(pos2(200.0, 200.0), vec2(16.0, 16.0))));
+    assert!(!app.session.in_interaction(), "opening the popover ends the preview");
+    assert!(!end_lost_location_scrub(&mut app), "the next panel pass loses no stop");
+    let mut end = EditEvents::new();
+    end.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+    apply_location(&mut app, &end, true);
+    let expected = vec![(0.0, "#ff0000".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "the popover's stop stays selected");
+    assert!(app.settled_previews.is_empty(), "the gesture's end clears its record");
 }
 
 /// The eyedropper selects the stop a Location scrub is moving before sampling its color.
@@ -2428,6 +2653,108 @@ fn a_removed_ramp_gesture_resolves_its_stop_after_a_direct_command() {
         replay.session.replay(command, params).unwrap();
     }
     assert_eq!(fill(&replay).gradient.stops, reordered, "journal replay keeps the committed stop order");
+}
+
+/// A ramp drag whose preview another edit kept ends on the stop that preview shows, wherever the pointer went after it.
+#[test]
+fn a_ramp_drag_ended_after_its_preview_was_kept_selects_the_stop_the_preview_shows() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    // The pointer passes the neighbor at a distance of 1.
+    for (kept_at, later, selected) in [(0.5, 1.5, 1), (1.5, 0.5, 2)] {
+        for ending in ["release", "escape", "removal"] {
+            let case = format!("{ending} at {later} after {kept_at}");
+            let mut rig = rig_with_stop(&four_stops(), 1);
+            let undo = rig.app().session.doc().unwrap().history.undo.len();
+            let from = rig.at("Color stop 2 of 4");
+            let span = rig.at("Color stop 3 of 4").x - from.x;
+            rig.fixture.drag_hold_at(from, vec2(span * kept_at, 0.0));
+            let (id, kept) = {
+                let mut app = rig.app();
+                assert!(app.session.in_interaction(), "the drag opens a preview: {case}");
+                crate::edits::settle_other_preview(&mut app, None);
+                assert!(!app.session.in_interaction(), "the other edit keeps the preview: {case}");
+                let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is still held").id;
+                (id, fill(&app).gradient.stops)
+            };
+            assert_eq!(kept[selected].color.to_hex(), "#808080", "the preview shows the dragged stop at its index: {case}");
+            let last = from + vec2(span * later, 0.0);
+            rig.fixture.frame(vec![egui::Event::PointerMoved(last)]);
+            match ending {
+                "release" => {
+                    rig.fixture.frame(vec![button(last, false)]);
+                }
+                "escape" => {
+                    rig.fixture.key(Key::Escape, Modifiers::NONE);
+                }
+                _ => crate::edits::end_removed(&mut rig.app(), &[id]),
+            }
+            let app = rig.app();
+            assert!(app.ui.gradient_panel.ramp.is_none(), "the drag has ended: {case}");
+            assert_eq!(fill(&app).gradient.stops, kept, "the later pointer positions move no stop: {case}");
+            assert_eq!(app.session.selected_stop(), Some(selected), "the dragged stop is the selected one: {case}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the kept preview is the only undo step: {case}");
+        }
+    }
+}
+
+/// A color that keeps a held ramp drag's preview and recolors the dragged stop leaves the drag to select that stop,
+/// whether a field's edit settles the drag first or a direct pick commits the preview with the color.
+#[test]
+fn a_ramp_drag_whose_kept_stop_is_recolored_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, apply as apply_color};
+    for settled_first in [true, false] {
+        let mut rig = rig_with_stop(&four_stops(), 1);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+        let mut app = rig.app();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the drag is held").id;
+        let tgt = ColorTarget::stop(&app, active_paint(&app), 2);
+        if settled_first {
+            crate::edits::settle_other_preview(&mut app, None);
+        }
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        apply_color(&mut app, &tgt, Color::from_hex("#ff0000").unwrap(), Live::Released, false);
+        assert!(!app.session.in_interaction(), "the color keeps the preview: settled first {settled_first}");
+        crate::edits::end_removed(&mut app, &[id]);
+        assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the dragged stop takes the color: settled first {settled_first}");
+        assert_eq!(app.session.selected_stop(), Some(2), "the drag's end selects the recolored stop: settled first {settled_first}");
+    }
+}
+
+/// A command that moves another stop during a ramp drag ends the drag on the panel's next pass, which keeps the preview
+/// and selects the dragged stop at its new index.
+#[test]
+fn a_ramp_drag_canceled_by_a_stop_reorder_selects_the_dragged_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let from = rig.at("Color stop 2 of 4");
+    let span = rig.at("Color stop 3 of 4").x - from.x;
+    rig.fixture.drag_hold_at(from, vec2(span * 1.5, 0.0));
+
+    let reordered = {
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color.to_hex(), "#808080", "the drag moves the 40% stop past its neighbor");
+        let mut changed = stops_json(&shown);
+        changed[3]["offset"] = json!(0.65);
+        app.run("paint.editGradient", json!({"stroke": false, "stops": changed})).unwrap();
+        let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp is still held").id;
+        assert!(crate::edits::removed_preview_may_commit(&app, id), "the ramp still owns the open preview");
+        assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the drag to end");
+        let reordered = fill(&app).gradient.stops;
+        assert_eq!(reordered[3], shown[2], "the dragged stop is unchanged at index 3");
+        reordered
+    };
+
+    // The panel-only rig does not call the app's removal handler.
+    rig.fixture.frame(vec![]);
+
+    let app = rig.app();
+    assert!(app.ui.gradient_panel.ramp.is_none(), "the panel pass ends the held drag");
+    assert!(!app.session.in_interaction(), "the panel pass closes the preview");
+    assert_eq!(fill(&app).gradient.stops, reordered, "cancel keeps the reordered stops");
+    assert_eq!(app.session.selected_stop(), Some(3), "the dragged stop stays selected at its new index");
 }
 
 /// Removing a Location gesture whose preview it opened commits that preview with the moved stop.
@@ -4212,7 +4539,7 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
 fn a_linked_color_from_another_document_links_no_stop() {
     let mut app = app(json!({"gradient": {}}));
     app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let red = Color::from_hex("#ff0000").unwrap();
     let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
     assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
@@ -4235,6 +4562,113 @@ fn a_color_dropped_on_the_ramp_keeps_its_model_in_a_cmyk_document() {
     rig.drag(rig.swatch("Drop Red"), pos2((a.x + b.x) / 2.0, a.y));
     let stops: Vec<Color> = fill(&rig.app()).gradient.stops.iter().map(|s| s.color).collect();
     assert_eq!(stops, [Color::WHITE, Color::rgb(1.0, 0.0, 0.0), Color::BLACK]);
+}
+
+/// `app` with a CMYK document whose gradient fill keeps the RGB colors of `stops`.
+fn cmyk_app_with_rgb_stops(stops: &Value) -> VectorcraftApp {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    app
+}
+
+/// In a CMYK document the Gradient Fill box, the slider and the selected stop's swatch show an out-of-gamut stop as its
+/// nearest CMYK reproduction, and so do the gradient swatches menu and the Presets picker. The gradient keeps its
+/// colors.
+#[test]
+fn a_cmyk_documents_gradient_shows_printable_colors() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffffff"}]);
+    // Everything that shows the selected stop's color in an RGB document.
+    let previews = {
+        let mut app = app(json!({"gradient": {"stops": stops}}));
+        app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+        previews_of(&mut Panel::new(app, show), blue)
+    };
+    assert!(previews > 0, "an RGB document shows the blue itself");
+    let mut app = cmyk_app_with_rgb_stops(&stops);
+    let ramp = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": ramp}, "keepModel": true})).unwrap();
+    let soft = app.session.gradient_preset("Soft Spectrum").unwrap().gradient.stops;
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let stored = fill(&app);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, blue, previews);
+
+    panel.click("Gradient swatches");
+    panel.frame();
+    assert!(panel.shows("Vivid Ramp"), "the menu is open");
+    assert_shown_printable(&mut panel, green, 1);
+    panel.key(Key::Escape, Modifiers::NONE);
+
+    panel.click("Presets");
+    panel.frame();
+    assert!(panel.shows("Soft Spectrum"), "the picker is open");
+    let outside =
+        soft.iter().map(|s| s.color).find(|c| indicator_color(&panel.app(), *c).to_hex() != c.to_hex()).expect("an out-of-gamut preset stop");
+    let printable = indicator_color(&panel.app(), outside);
+    assert!(previews_of(&mut panel, printable) > 0, "the preset's preview shows the printable color");
+    assert_eq!(previews_of(&mut panel, outside), 0, "no preview shows the preset's stored color");
+    assert_eq!(fill(&panel.app()), stored, "the gradient keeps its colors");
+}
+
+/// In a CMYK document the swatch of a freeform gradient's selected point shows its out-of-gamut color as the nearest
+/// CMYK reproduction, and the point keeps it.
+#[test]
+fn a_cmyk_documents_freeform_point_shows_its_printable_color() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable};
+
+    let blue = Color::rgb8(0, 0, 255);
+    let mut app = cmyk_app_with_rgb_stops(&json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]));
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+    assert!(recolor_selected(&mut app, blue, &json!({"swatch": "Vivid Blue"})));
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, blue, 1);
+    assert_eq!(fill(&panel.app()).freeform.map(|f| f.points[1].color), Some(blue), "the point keeps its color");
+}
+
+/// The slider of a CMYK document shows printable colors and edits the stored ones: dragging a stop over several frames
+/// and adding a stop leave the same stops as in an RGB document, one undo step each.
+#[test]
+fn slider_edits_in_a_cmyk_document_keep_the_stored_colors() {
+    let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 0.3, "color": "#00ff00"}, {"offset": 1, "color": "#ff00ff"}]);
+    let edited = |app: VectorcraftApp| {
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut rig = Rig::new(app);
+        let (first, second, last) = (rig.at("Color stop 1 of 3"), rig.at("Color stop 2 of 3"), rig.at("Color stop 3 of 3"));
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let width = last.x - first.x;
+        rig.fixture.frame(vec![egui::Event::PointerMoved(second)]);
+        rig.fixture.frame(vec![button(second, true)]);
+        for step in [0.1, 0.2, 0.3] {
+            rig.fixture.frame(vec![egui::Event::PointerMoved(second + vec2(width * step, 0.0))]);
+            rig.fixture.frame(Vec::new());
+            assert!(rig.app().session.in_interaction(), "the drag goes on");
+        }
+        rig.fixture.frame(vec![button(second + vec2(width * 0.3, 0.0), false)]);
+        rig.fixture.settle();
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+        let dragged = fill(&rig.app()).gradient.stops;
+        // Insert adds a stop after the selected one.
+        rig.click("Color stop 1 of 3");
+        rig.fixture.key(Key::Insert, Modifiers::NONE).settle();
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 2, "the added stop is one undo step");
+        (dragged, fill(&rig.app()).gradient.stops)
+    };
+    let rgb = edited(app(json!({"gradient": {"stops": stops}})));
+    assert_eq!(rgb.0.iter().map(|s| s.color).collect::<Vec<_>>(), [Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0), Color::rgb8(255, 0, 255)]);
+    assert!((rgb.0[1].offset - 0.6).abs() < 0.02, "the drag moved the stop to {}", rgb.0[1].offset);
+    assert_eq!(rgb.1.len(), 4, "Insert added a stop");
+    assert_eq!(edited(cmyk_app_with_rgb_stops(&stops)), rgb);
 }
 
 #[test]
@@ -4271,37 +4705,6 @@ fn escape_ends_the_stop_eyedropper_and_returns_to_the_gradient_tool() {
     assert_eq!(app.session.active().unwrap().selection.objects, selected, "the selection stays");
 }
 
-// ---------- the panel in the app window ----------
-
-/// A selected gradient stop: the panel shows its Color row.
-fn select_a_stop(app: &mut VectorcraftApp) {
-    app.run("paint.setFill", json!({"gradient": {}})).unwrap();
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-}
-
-/// The Gradient panel shown at `place` in the whole app window over a selected rectangle that `setup` paints, drawn
-/// in `lang`, with the catalog strings `names` as `lang` shows them. The Gradient Fill box is always asked for, so a
-/// docked panel is found by it.
-fn shown(lang: &str, place: Place, setup: fn(&mut VectorcraftApp), names: &[&str]) -> Shown {
-    let mut app = super::super::tests_appearance::app_with_rect();
-    setup(&mut app);
-    let asked: Vec<&str> = names.iter().copied().chain(["Gradient Fill"]).collect();
-    floated(app, "gradient", lang, place, &asked)
-}
-
-/// Docked, every control of the panel stays inside its column, with a solid fill (the panel shows its notice) and
-/// with a stop selected (its Color row), in languages with longer words.
-#[test]
-fn the_gradient_panel_stays_inside_its_dock_column() {
-    for lang in ["en", "fr", "de"] {
-        for setup in [|_: &mut VectorcraftApp| {}, select_a_stop] {
-            let panel = shown(lang, Place::Docked, setup, &[]);
-            let past = panel.past(panel.nodes.clone());
-            assert!(past.is_empty(), "past the docked panel in {lang}: {past:?}");
-        }
-    }
-}
-
 /// In a panel at the narrowest panel width the Type, Method, Spread and stop rows wrap: their controls stay inside
 /// the panel, except the last type button. The five type buttons are one `Segmented` control, which keeps its
 /// segments on one line, so at this width Freeform Gradient reaches 2 pt past the panel's right edge. The test
@@ -4333,21 +4736,6 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
             assert!(inside, "Freeform Gradient at {freeform:?} is more than {TYPE_OVERFLOW} pt past {:?} in {lang}", panel.body);
         }
     }
-}
-
-/// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
-#[test]
-fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
-    let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
-    let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
-    for row in rows {
-        let middles = panel.middles(row);
-        assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
-    }
-    let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);
-    assert!((thumb.top() - linear.top()).abs() < 1.0, "the thumbnail {thumb:?} is not level with the type buttons {linear:?}");
 }
 
 /// The paints of the selected object's appearance rows, in stack order.

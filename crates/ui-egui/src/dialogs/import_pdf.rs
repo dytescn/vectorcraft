@@ -140,10 +140,13 @@ fn render_page_preview(
     white: bool,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
-    let px = PREVIEW_PX * pixels_per_point as f64;
-    let scale = px / region.width().max(region.height()).max(1.0);
+    let scale = preview_scale(region, pixels_per_point);
     let img = renderer.render_region_words(doc, region, scale, white);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
+}
+
+pub(super) fn preview_scale(region: craft_geom::Rect, pixels_per_point: f32) -> f64 {
+    PREVIEW_PX * f64::from(pixels_per_point) / region.width().max(region.height()).max(1.0)
 }
 
 /// Everything the dialog asks and shows: the form's value, and what an OK needs to open or place the file.
@@ -168,6 +171,8 @@ struct State {
     start_crop: CropTo,
     text_as: TextAs,
     pdf: bool,
+    ai_default: bool,
+    ai_preference: bool,
     password: String,
     locked: bool,
     password_only: bool,
@@ -241,8 +246,9 @@ impl State {
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
         // apart: the Import PDF Text As preference does not apply to it, so a choice the preference started
         // goes back to Editable.
-        if self.pdf && fileio::carries_copy(&opened) {
+        if (self.pdf || self.ai_default && self.place.is_none()) && fileio::carries_copy(&opened) {
             self.pdf = false;
+            self.ai_default = false;
             if !self.text_as_given && !self.text_as_picked {
                 self.text_as = TextAs::Text;
             }
@@ -261,6 +267,11 @@ impl State {
     /// The Text choice the preview renders with (a linked place: as editable text).
     fn preview_text_as(&self) -> TextAs {
         if self.places_linked() { TextAs::Text } else { self.text_as }
+    }
+
+    /// A place's implicit AI text choice applies only to imported PDF artwork.
+    fn preview_uses_default(&self) -> bool {
+        self.ai_preference && self.place.is_some() && !self.text_as_given && !self.text_as_picked
     }
 
     fn to_json(&self) -> Value {
@@ -346,7 +357,8 @@ pub(super) struct ImportPdfDialog {
     password_error: Option<String>,
     /// The OK the pump has not answered.
     held: HeldAnswer<State>,
-    /// The waiting picker batch can be canceled without confirming this file.
+    /// The files that wait their turn ([`crate::opening::files_wait`]) can be canceled without
+    /// confirming this one.
     cancel_batch_available: bool,
     cancel_batch: bool,
 }
@@ -372,7 +384,7 @@ impl ImportPdfDialog {
         if self.s.locked {
             return None;
         }
-        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), self.s.preview_text_as().id()));
+        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), self.s.preview_text_as().id(), self.s.preview_uses_default()));
         (self.preview.as_ref().map(|(shown, _)| *shown) != Some(revision)).then_some(revision)
     }
 
@@ -510,6 +522,8 @@ impl StackDialog for ImportPdfDialog {
         Some(self.s.to_json())
     }
 
+    super::batch::sets_all_or_none!(s, password_input);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         self.s.set_field(field, value)?;
         if field == "password" {
@@ -527,7 +541,7 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
         Stack::new().show(ui, |ui, _| {
             if let Some((revision, image)) = preview {
                 let image = || (**image).clone();
-                Picture::new(tl!("Page preview"), token, &image).revision(*revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                Picture::new(tl!("Page preview"), token, image).revision(*revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
             }
             let mut to = None;
             Row::new().show(ui, |ui, _| {
@@ -602,6 +616,42 @@ fn opening_crop(opened: Option<&vectorcraft_pdf::Opened>, editor_document: bool)
     opened.map_or_else(CropTo::default, |opened| fileio::LoadOptions::default().page_crop(opened, editor_document))
 }
 
+/// What the dialog asks about a file: its pages, or its password when it is locked.
+struct Question {
+    /// The format id: `pdf`, `ai` or `ait`.
+    format: &'static str,
+    opened: Result<vectorcraft_pdf::Opened, PdfError>,
+    /// The number of pages; 0 while the file is locked.
+    pages: usize,
+    locked: bool,
+}
+
+/// The question [`offer`] asks about `bytes`, to place the file (`placing`) or to open it; `None`
+/// when there is none.
+fn question(name: &str, bytes: &[u8], placing: bool) -> Option<Question> {
+    let format = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait"))?;
+    // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
+    // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
+    // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
+    // asks, as its pages are what it is. Placing still asks, since a place takes one page.
+    // The file is read once for both checks.
+    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    if !placing && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
+        return None;
+    }
+    let (pages, locked) = match opened.as_ref().map(vectorcraft_pdf::Opened::page_count) {
+        Ok(count) if count > 1 => (count, false),
+        Err(PdfError::NeedsPassword) => (0, true),
+        _ => return None,
+    };
+    Some(Question { format, opened, pages, locked })
+}
+
+/// Whether [`offer`] asks about `bytes` to open the file.
+pub(super) fn asks_to_open(name: &str, bytes: &[u8]) -> bool {
+    question(name, bytes, false).is_some()
+}
+
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when the
 /// file is a PDF (or `.ai`/`.ait`) with several pages or a password; false when there's nothing to
 /// ask (the caller goes on), including, when opening, a file that carries its VectorCraft document
@@ -612,29 +662,16 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
 
 /// [`offer`]; `password_only` asks only for the password (Place with Show Import Options off).
 fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>, password_only: bool) -> bool {
-    let Some(format) = fileio::detect(name, bytes).map(|f| f.id).filter(|id| matches!(*id, "pdf" | "ai" | "ait")) else {
-        return false;
-    };
-    // A file carrying its VectorCraft document (a saved .ai, or a PDF saved with Preserve Editing)
-    // opens as that document, every artboard and layer: there are no pages to pick. So does a .ai
-    // or .ait with its editing data, which holds them all (#6135); a PDF with editing data still
-    // asks, as its pages are what it is. Placing still asks, since a place takes one page.
-    // The file is read once for both checks.
-    let opened = vectorcraft_pdf::open_pdf(bytes, None);
-    if place.is_none() && opened.as_ref().is_ok_and(|o| o.editing().is_some() || (format != "pdf" && o.has_illustrator_data())) {
-        return false;
-    }
+    let Some(Question { format, opened, pages, locked }) = question(name, bytes, place.is_some()) else { return false };
     let crop = if place.is_none() { opening_crop(opened.as_ref().ok(), format != "pdf") } else { CropTo::default() };
     // The Import PDF Text As preference is for PDFs that carry neither an editor's copy of their art nor a
     // VectorCraft document: a `.ai` or `.ait` file, and such a PDF, start from Editable, as they open
     // or are placed without the dialog. An encrypted file is told apart once it is unlocked
     // ([`State::unlock`]).
     let pdf = format == "pdf" && !opened.as_ref().is_ok_and(fileio::carries_copy);
-    let (pages, locked) = match opened.map(|o| o.page_count()) {
-        Ok(count) if count > 1 => (count, false),
-        Err(PdfError::NeedsPassword) => (0, true),
-        _ => return false,
-    };
+    let ai_preference = format == "ai"
+        && place.and_then(|p| p.get("textAsDefaultForAi")).map_or(app.session.prefs.pdf_text_as_for_ai, |value| value.as_bool().unwrap_or(false));
+    let ai_default = ai_preference && (place.is_some() || !opened.as_ref().is_ok_and(fileio::carries_copy));
     let Some(dialogs) = app.dialogs() else { return false };
     let mut state = State {
         place: None,
@@ -649,8 +686,10 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         link_pages: None,
         crop,
         start_crop: crop,
-        text_as: if pdf { preferred_text_as(app) } else { TextAs::Text },
+        text_as: if pdf || ai_default { preferred_text_as(app) } else { TextAs::Text },
         pdf,
+        ai_default,
+        ai_preference,
         password: String::new(),
         locked,
         password_only: password_only && place.is_some(),
@@ -671,7 +710,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         // of the preference, as `file.place` reads it.
         let default = p.get("textAsDefault").and_then(Value::as_str).filter(|id| TextAs::IDS.iter().any(|i| i.eq_ignore_ascii_case(id)));
         if given.is_none()
-            && state.pdf
+            && (state.pdf || state.ai_default)
             && let Some(id) = default
         {
             state.text_as = text_as_of(id);
@@ -688,7 +727,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
         }
         state.place = Some(rest);
     }
-    let cancel_batch_available = state.place.is_none() && !app.opening.queued.is_empty();
+    let cancel_batch_available = state.place.is_none() && crate::opening::files_wait(app);
     dialogs.with(|host| host.open(ImportPdfDialog::new(state, cancel_batch_available)));
     true
 }
@@ -749,6 +788,9 @@ pub(crate) fn preferred_text_as(app: &VectorcraftApp) -> TextAs {
 /// aren't an object are left for `document.open` to refuse.
 pub(crate) fn with_preferred_text_as(app: &VectorcraftApp, mut p: Value) -> Value {
     let options = p.is_object() || p.is_null();
+    if app.session.prefs.pdf_text_as_for_ai && p.get("textAsDefault").is_some_and(|value| !value.is_null()) && p.get("textAsDefaultForAi").is_none() {
+        p["textAsDefaultForAi"] = json!(true);
+    }
     if gives_text_choice(&p) || !options || preferred_text_as(app) == TextAs::Text {
         return p;
     }
@@ -756,6 +798,9 @@ pub(crate) fn with_preferred_text_as(app: &VectorcraftApp, mut p: Value) -> Valu
         p = json!({});
     }
     p["textAsDefault"] = json!(TextAs::Outlines.id());
+    if app.session.prefs.pdf_text_as_for_ai && p.get("textAsDefaultForAi").is_none() {
+        p["textAsDefaultForAi"] = json!(true);
+    }
     p
 }
 
@@ -765,11 +810,17 @@ pub(crate) fn with_preferred_text_as(app: &VectorcraftApp, mut p: Value) -> Valu
 /// embedded that carries no editor's copy of its art or VectorCraft document. A linked page shows
 /// the file's own text and stays linked.
 pub(crate) fn place_with_preferred_text_as(app: &VectorcraftApp, p: &mut Value) {
+    if app.session.prefs.pdf_text_as_for_ai && p.get("textAsDefault").is_some_and(|value| !value.is_null()) && p.get("textAsDefaultForAi").is_none() {
+        p["textAsDefaultForAi"] = json!(true);
+    }
     if gives_text_choice(p) || preferred_text_as(app) == TextAs::Text {
         return;
     }
     if let Some(o) = p.as_object_mut() {
         o.insert("textAsDefault".into(), json!(TextAs::Outlines.id()));
+        if app.session.prefs.pdf_text_as_for_ai {
+            o.entry("textAsDefaultForAi").or_insert(json!(true));
+        }
     }
 }
 
@@ -803,12 +854,26 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             p["password"] = json!(pw);
         }
         // A `textAs` left with the other params is one `file.place` refuses; null leaves it out.
-        if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) {
+        if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) && (!s.ai_preference || s.text_as_given || s.text_as_picked) {
             p["textAs"] = json!(s.text_as.id());
+        } else if !s.places_linked() && s.ai_preference && p.get("textAs").is_none_or(Value::is_null) {
+            // The displayed default belongs to this dialog, even if the preference changes before OK.
+            if p.get("textAsDefault").is_none_or(Value::is_null) {
+                p["textAsDefault"] = json!(s.text_as.id());
+            }
+            p["textAsDefaultForAi"] = json!(true);
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {
-        let mut p = json!({"textAs": s.text_as.id()});
+        let mut p = json!({});
+        if !s.ai_preference || s.text_as_picked {
+            p["textAs"] = json!(s.text_as.id());
+        } else {
+            // Keep the displayed default on both the synchronous and background paths.
+            // In particular, an unlocked editing copy may have reset the choice to Editable.
+            p["textAsDefault"] = json!(s.text_as.id());
+            p["textAsDefaultForAi"] = json!(true);
+        }
         if let Some(pw) = s.password() {
             p["password"] = json!(pw);
         }
@@ -846,7 +911,16 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
-    let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
+    let use_default = s.preview_uses_default();
+    let text_as = s.preview_text_as();
+    let opts = fileio::LoadOptions {
+        crop: s.crop,
+        password: s.password(),
+        text_as: if use_default { TextAs::Text } else { text_as },
+        text_as_default: use_default.then_some(text_as),
+        text_as_default_for_ai: use_default,
+        ..Default::default()
+    };
     let page = s.page().saturating_sub(1);
     let doc = if s.place.is_some() {
         vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
@@ -865,11 +939,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let cancel_batch = dialogs.with(|host| {
         let Some(dialog) = host.get_mut::<ImportPdfDialog>() else { return false };
-        dialog.cancel_batch_available = dialog.s.place.is_none() && !app.opening.queued.is_empty();
+        dialog.cancel_batch_available = dialog.s.place.is_none() && crate::opening::files_wait(app);
         std::mem::take(&mut dialog.cancel_batch)
     });
     if cancel_batch {
-        let _ = app.run("file.cancelOpen", json!({}));
+        // A file confirmed earlier may still be read: it opens.
+        crate::opening::cancel_unanswered(app);
         dialogs.with(|host| {
             host.cancel_by_id(ctx, dialog_id(KIND));
         });
@@ -932,6 +1007,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn ai_preview_distinguishes_default_and_explicit_outlines() {
+        let state = State { place: Some(json!({"link": false})), text_as: TextAs::Outlines, ai_preference: true, ..Default::default() };
+        let mut dialog = ImportPdfDialog::new(state, false);
+        let implicit = dialog.wanted_preview().unwrap();
+        dialog.set_preview(implicit, None);
+        assert!(dialog.wanted_preview().is_none());
+        dialog.s.text_as_picked = true;
+        assert_ne!(dialog.wanted_preview(), Some(implicit));
+        assert!(dialog.wanted_preview().is_some());
+    }
+
+    /// A refused batch does not count as picking what the text becomes.
+    #[test]
+    fn a_refused_batch_picks_no_text_choice() {
+        let mut dialog = ImportPdfDialog::new(State { page_count: 1, ..Default::default() }, false);
+        super::super::batch::refused(&mut dialog, &[("textAs", json!("outlines")), ("page", json!("two"))]);
+        assert_eq!((dialog.s.text_as, dialog.s.text_as_picked), (TextAs::Text, false));
+    }
 
     #[test]
     fn editable_pdf_with_an_unresolved_attachment_starts_on_crop_box() {

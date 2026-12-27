@@ -12,34 +12,7 @@ use vectorcraft_engine::Session;
 use crate::print::{Papers, PrintJob, PrintService};
 use crate::{Services, VectorcraftApp};
 
-/// What the mock service was sent: (printer, title, PDF).
-type Jobs = Rc<RefCell<Vec<(Option<String>, String, Vec<u8>)>>>;
-
-/// What the app wrote: (path, bytes).
-type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
-
-struct MockPrint(Jobs);
-
-impl PrintService for MockPrint {
-    fn printers(&mut self) -> Vec<Printer> {
-        vec![Printer::new("Office"), Printer::new("Proofer").is_default(true)]
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.0.borrow_mut().push((job.printer.map(str::to_string), job.title.to_string(), job.pdf.to_vec()));
-        Ok(format!("Sent to {}", job.printer.unwrap_or("the default printer")))
-    }
-}
-
-/// An app with three 120 × 90 artboards and a rectangle, printing through the mock.
-fn app() -> (VectorcraftApp, Jobs) {
-    let jobs = Jobs::default();
-    let services = Services { print: Some(Box::new(MockPrint(jobs.clone()))), ..Default::default() };
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
-    app.run("file.new", json!({"width": 120, "height": 90, "artboards": 3})).unwrap();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    (app, jobs)
-}
+include!("../tests/support/dialogs/tests_print.rs");
 
 /// The app's egui context, over which its window's dialogs run.
 fn ctx(app: &VectorcraftApp) -> egui::Context {
@@ -146,10 +119,6 @@ pub(super) fn press_control(app: &mut VectorcraftApp, control: Value) {
     pump(app);
 }
 
-fn pages(pdf: &[u8]) -> usize {
-    vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
-}
-
 /// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
 /// quarter second on).
 fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
@@ -208,6 +177,141 @@ fn print_lengths_show_and_take_the_documents_general_unit() {
     call(&mut app, "ui.key", json!({"key": "Tab"}));
     let width = fields(&app)["width"].as_f64().unwrap();
     assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
+}
+
+#[test]
+fn paper_shows_and_takes_millimeters_or_inches_in_a_document_in_points_or_pixels() {
+    use craft::i18n::{Measurement, Region};
+    use vectorcraft_doc::Unit;
+
+    use super::print::paper_unit_of;
+
+    for general in [Unit::Points, Unit::Pixels] {
+        assert_eq!(paper_unit_of(general, Measurement::Metric), Unit::Millimeters);
+        assert_eq!(paper_unit_of(general, Measurement::Us), Unit::Inches);
+        // The dialog shows the unit of the system these tests run on.
+        let paper = paper_unit_of(general, Region::system().measurement);
+        let (mut app, _) = app();
+        app.run("document.setUnits", json!({"units": general.label()})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!("custom"));
+        set(&mut app, "width", json!(10.0 * paper.points()));
+        let texts = window_texts(&mut app);
+        let shown = format!("10 {}", paper.suffix());
+        assert!(texts.iter().any(|(t, _)| *t == shown), "Width shows {shown} in a document in {}: {texts:?}", general.label());
+        // A number typed into Width is read in that unit too.
+        press_control(&mut app, json!({"name": "Width", "index": 0}));
+        call(&mut app, "ui.text", json!({"text": "20"}));
+        call(&mut app, "ui.key", json!({"key": "Tab"}));
+        let width = fields(&app)["width"].as_f64().unwrap();
+        assert!((width - 20.0 * paper.points()).abs() < 1e-6, "20 {} is stored as {width} pt", paper.suffix());
+    }
+}
+
+/// One arrow press in a length adds one step of the unit it shows: a millimeter where it shows millimeters and a
+/// sixteenth of an inch where it shows inches, not a whole inch.
+#[test]
+fn an_arrow_press_steps_a_length_by_a_millimeter_or_a_sixteenth_of_an_inch() {
+    use vectorcraft_doc::Unit;
+
+    use super::print::length_step;
+
+    for (unit, step) in [(Unit::Millimeters, 1.0), (Unit::Centimeters, 0.1), (Unit::Inches, 0.0625), (Unit::Points, 1.0)] {
+        assert!((length_step(unit) - step).abs() < 1e-9, "{}: {}", unit.label(), length_step(unit));
+    }
+    // The document's unit picks the dialog's.
+    for (units, points) in [("mm", 72.0 / 25.4), ("inches", 72.0 / 16.0)] {
+        let (mut app, _) = app();
+        app.run("document.setUnits", json!({ "units": units })).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!("custom"));
+        set(&mut app, "width", json!(360.0));
+        press_control(&mut app, json!({"name": "Width", "index": 0}));
+        call(&mut app, "ui.key", json!({"key": "ArrowUp"}));
+        let added = fields(&app)["width"].as_f64().unwrap() - 360.0;
+        assert!((added - points).abs() < 1e-3, "one press in {units} adds {points} pt, not {added} pt");
+    }
+}
+
+/// The Units row beside Size shows every length in the unit chosen there, points included, and a bare number typed
+/// into a length is read in it.
+#[test]
+fn the_units_beside_size_show_and_take_lengths_in_points_again() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(612.0));
+    for (unit, shown) in [("Points", "612 pt"), ("Inches", "8.5 in"), ("Millimeters", "215.9 mm")] {
+        set(&mut app, "__units", json!(unit));
+        pump(&mut app);
+        let texts = window_texts(&mut app);
+        assert!(texts.iter().any(|(t, _)| t == shown), "Width shows {shown} in {unit}: {texts:?}");
+    }
+    set(&mut app, "__units", json!("Points"));
+    pump(&mut app);
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "20"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    assert_eq!(fields(&app)["width"].as_f64(), Some(20.0), "20 is read in points");
+}
+
+/// The Summary shows a changed length in the unit of the fields, not in bare points.
+#[test]
+fn the_summary_shows_lengths_in_the_unit_of_the_fields() {
+    use vectorcraft_doc::Unit;
+
+    let changed = [json!({"option": "bleed.top", "value": 9.0}), json!({"option": "copies", "value": 2})];
+    let lines = super::print::changed_lines(&changed, Unit::Inches);
+    assert!(lines[0].ends_with(" 0.125 in"), "{lines:?}");
+    assert!(lines[1].ends_with(" 2"), "a count is no length: {lines:?}");
+    assert!(super::print::changed_lines(&changed, Unit::Millimeters)[0].ends_with(" 3.175 mm"));
+
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "margin", json!(9.0));
+    set(&mut app, "section", json!("Summary"));
+    for (unit, shown) in [("Inches", "0.125 in"), ("Points", "9 pt")] {
+        set(&mut app, "__units", json!(unit));
+        pump(&mut app);
+        let options = options_summary(&mut app);
+        assert!(options.lines().any(|l| l.ends_with(&format!(" {shown}"))), "the margin shows as {shown} in {unit}: {options}");
+    }
+}
+
+/// The Options text of the Summary section, which is showing.
+fn options_summary(app: &mut VectorcraftApp) -> String {
+    let nodes = summary_tree(app).nodes;
+    let options = nodes.iter().filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Options")).find_map(|(_, n)| n.value());
+    options.expect("the Options summary").to_string()
+}
+
+/// A unit chosen while another drawing is active reaches the Summary once the dialog's own drawing is active again.
+#[test]
+fn the_summary_takes_a_unit_chosen_while_another_drawing_is_active() {
+    let (mut app, _) = app();
+    app.run("file.new", json!({"width": 180, "height": 100, "name": "Other drawing"})).unwrap();
+    let activate = |app: &mut VectorcraftApp, index| app.run("document.activate", json!({"index": index})).unwrap();
+    activate(&mut app, 0);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "margin", json!(9.0));
+    set(&mut app, "section", json!("Summary"));
+    set(&mut app, "__units", json!("Points"));
+    pump(&mut app);
+    let before = options_summary(&mut app);
+    assert!(before.lines().any(|l| l.ends_with(" 9 pt")), "the margin shows in points first: {before}");
+
+    activate(&mut app, 1);
+    set(&mut app, "__units", json!("Inches"));
+    pump(&mut app);
+    activate(&mut app, 0);
+    pump(&mut app);
+    let after = options_summary(&mut app);
+    assert!(after.lines().any(|l| l.ends_with(" 0.125 in")), "the margin shows in the unit chosen meanwhile: {after}");
 }
 
 #[test]
@@ -387,7 +491,7 @@ impl PrintService for PaperPrint {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         self.1.borrow_mut().push(printer.to_string());
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height, saved: false };
         Papers::Ready(match printer {
             "Card" => vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)],
             _ => vec![],
@@ -553,7 +657,7 @@ impl PrintService for CardPrinters {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
-        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }])
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height, saved: false }])
     }
 }
 
@@ -594,7 +698,7 @@ impl PrintService for NearLetter {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let width = if printer == "Far" { 611.6 } else { 611.2 };
-        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0 }])
+        Papers::Ready(vec![crate::print::Paper { key: "Wide".into(), label: "Wide".into(), width, height: 792.0, saved: false }])
     }
 }
 
@@ -752,197 +856,119 @@ fn a_preset_size_the_printer_does_not_list_stays_a_choice() {
     set(&mut app, "media", json!("a3"));
 }
 
-#[test]
-fn a_ppd_lists_its_paper_dimensions_by_name() {
-    let ppd = "*OpenUI *PageSize/Media Size: PickOne\r\n\
-        *PageSize Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"\r\n\
-        *PageSize CR80/CR80 Card: \"<</PageSize[153 243]>>setpagedevice\"\r\n\
-        *CloseUI: *PageSize\r\n\
-        *PaperDimension Letter: \"612 792\"\r\n\
-        *PaperDimension CR80: \"153 243\"\r\n\
-        *PaperDimension CR80: \"100 100\"\r\n\
-        *PaperDimension Label/25 mm Label: \"70 70\"\r\n\
-        *PaperDimension Speck/Speck: \"2 2\"\r\n\
-        *PaperDimension Bad: \"612\"\r\n\
-        *PaperDimension Roll/Banner Roll: \"612 14400\"\r\n";
-    let papers = crate::print::ppd_papers(ppd);
-    let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    // Label stock under an inch is listed. The repeated CR80, a size below 3 pt and a line without a height are
-    // left out.
-    assert_eq!(
-        got,
-        [
-            ("Letter", "US Letter", 612.0, 792.0),
-            ("CR80", "CR80 Card", 153.0, 243.0),
-            ("Label", "25 mm Label", 70.0, 70.0),
-            ("Roll", "Banner Roll", 612.0, 14400.0)
-        ]
-    );
-}
+/// Printers on a Mac with paper sizes saved under Manage Custom Sizes: Office's driver lists no papers, and Card's lists
+/// US Letter. Lid was removed in macOS by the time Late is looked up. Each job's paper is recorded.
+struct SavedPaperPrint(Rc<RefCell<Vec<Option<String>>>>);
 
-#[test]
-fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
-    let out = "1\tLetter\t850\t1100\r\n\
-        256\tCard\t213\t338\r\n\
-        256\tBanner\t850\t2000\r\n\
-        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t10\t10\r\n10\tSpeck\t4\t4\r\n";
-    let papers = crate::print::windows_papers(out);
-    let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    assert_eq!(got.len(), 5, "{got:?}");
-    assert_eq!((got[0].0, got[0].1), ("Letter", "Letter"));
-    assert!((got[0].2 - 612.0).abs() < 1e-9 && (got[0].3 - 792.0).abs() < 1e-9);
-    assert_eq!((got[1].0, got[1].1), ("Card", "Card"));
-    assert_eq!((got[2].0, got[2].1), ("Banner", "Banner"));
-    assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
-    // A tenth of an inch (7.2 pt) is listed; Speck, under 3 pt, is left out.
-    assert_eq!((got[4].0, got[4].1), ("Tiny", "Tiny"));
-    assert!((got[4].2 - 7.2).abs() < 1e-9 && (got[4].3 - 7.2).abs() < 1e-9, "{:?}", got[4]);
-}
-
-#[test]
-fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
-    let out = "ColorModel/Color Mode: Gray *RGB\n\
-        PageSize/Media Size: *Letter A4 Legal na_index-4x6_4x6in iso_a5_148x210mm B5 ISOB4 Custom.WIDTHxHEIGHT Unknown Letter\r\n\
-        media/Media: om_cr80_54x85.6mm om_label_25x25mm tiny_1x1mm\n\
-        InputSlot/Source: *Auto Tray1\n";
-    let papers = crate::print::lpoptions_papers(out);
-    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // The custom size, the keyword of unknown size, the repeated Letter and a size below 3 pt are left out; 25 mm
-    // label stock is listed.
-    assert_eq!(
-        got,
-        [
-            ("Letter", 612, 792),
-            ("A4", 595, 842),
-            ("Legal", 612, 1008),
-            ("na_index-4x6_4x6in", 288, 432),
-            ("iso_a5_148x210mm", 420, 595),
-            // CUPS names the JIS B sizes B4 and B5, and the ISO ones ISOB4 and ISOB5.
-            ("B5", 516, 729),
-            ("ISOB4", 709, 1001),
-            ("om_cr80_54x85.6mm", 153, 243),
-            ("om_label_25x25mm", 71, 71)
-        ]
-    );
-    assert!(crate::print::lpoptions_papers("PageSize: \nbroken\nInputSlot: *A4\n").is_empty());
-}
-
-#[test]
-fn a_queue_without_any_ppd_lists_the_media_its_ipp_attributes_report() {
-    let out = "\"get-printer-attributes.test\":\n\
-        \x20       media-default (keyword) = na_letter_8.5x11in\n\
-        \x20       media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm,custom_min_1x1in,oe_photo-l_3.5x5in,na_letter_8.5x11in\r\n\
-        \x20       media-ready (1setOf keyword) = iso_a5_148x210mm\n";
-    let papers = crate::print::ipp_papers(out);
-    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // Only media-supported counts; the custom range and the repeated Letter are left out.
-    assert_eq!(got, [("na_letter_8.5x11in", 612, 792), ("iso_a4_210x297mm", 595, 842), ("oe_photo-l_3.5x5in", 252, 360)]);
-    assert!(crate::print::ipp_papers("media-supported (1setOf keyword) = \n").is_empty());
-}
-
-#[test]
-fn the_ipp_lookup_asks_the_scheduler_cups_uses_for_the_queue() {
-    use crate::print::ipp_queue_uri;
-    assert_eq!(ipp_queue_uri(None, None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
-    assert_eq!(ipp_queue_uri(Some(" "), None, "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), None, "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), None, "Lab"), None, "a domain socket has no URI");
-    assert_eq!(ipp_queue_uri(None, None, ""), None);
-}
-
-#[test]
-fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
-    use crate::print::{ipp_port, ipp_queue_uri};
-    assert_eq!(ipp_queue_uri(Some("print.example.com"), Some(8631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
-    assert_eq!(
-        ipp_queue_uri(None, Some(8631), "Lab").as_deref(),
-        Some("ipp://localhost/printers/Lab"),
-        "with no server named, CUPS uses its domain socket, not IPP_PORT"
-    );
-    assert_eq!(
-        ipp_queue_uri(Some("print.example.com:631"), Some(8631), "Lab").as_deref(),
-        Some("ipp://print.example.com:631/printers/Lab"),
-        "a port in the server name wins"
-    );
-    assert_eq!(ipp_queue_uri(Some("[::1]"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:8631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("[::1]:632"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:632/printers/Lab"));
-    assert_eq!(ipp_port(Some("8631")), Some(8631));
-    for invalid in [None, Some(""), Some("0"), Some("70000"), Some("ipp")] {
-        assert_eq!(ipp_port(invalid), None, "{invalid:?}");
-    }
-    assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
-}
-
-#[test]
-fn a_bare_ipv6_server_gets_brackets_in_the_queue_uri() {
-    use crate::print::ipp_queue_uri;
-    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), None, "Lab").as_deref(), Some("ipp://[2001:db8::beef]/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), Some(8631), "Lab").as_deref(), Some("ipp://[2001:db8::beef]:8631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("fd00::cafe/version=1.1"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), Some(631), "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("fe80::abcd%eth0"), None, "Lab").as_deref(), Some("ipp://[fe80::abcd%25eth0]/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("print.example.com:8631"), Some(631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
-}
-
-#[test]
-fn ipp_port_completes_a_server_named_without_a_port() {
-    use crate::print::server_with_ipp_port;
-    assert_eq!(server_with_ipp_port("localhost", Some(8631)), "localhost:8631");
-    assert_eq!(server_with_ipp_port("localhost/version=1.1", Some(8631)), "localhost:8631/version=1.1");
-    assert_eq!(server_with_ipp_port("fd00::cafe", Some(8631)), "[fd00::cafe]:8631");
-    assert_eq!(server_with_ipp_port("2001:db8::1", Some(8631)), "2001:db8::1", "CUPS reads a last group of digits as the port");
-    assert_eq!(server_with_ipp_port("[::1]", Some(8631)), "[::1]:8631");
-    assert_eq!(server_with_ipp_port("localhost:631", Some(8631)), "localhost:631", "a port in the server name wins");
-    assert_eq!(server_with_ipp_port("[::1]:631", Some(8631)), "[::1]:631");
-    assert_eq!(server_with_ipp_port("/run/cups/cups.sock", Some(8631)), "/run/cups/cups.sock", "a domain socket has no port");
-    assert_eq!(server_with_ipp_port("localhost", None), "localhost");
-}
-
-/// What the paper-keyword service was asked to print on: each job's paper.
-type SentPapers = Rc<RefCell<Vec<Option<String>>>>;
-
-/// One printer, Card, whose driver lists US Letter and a CR80 card, and which keeps each job's paper keyword.
-struct KeywordPrint(SentPapers, bool);
-
-impl PrintService for KeywordPrint {
-    fn applies_paper(&self) -> bool {
-        self.1
-    }
-
+impl PrintService for SavedPaperPrint {
     fn printers(&mut self) -> Vec<Printer> {
-        vec![Printer::new("Card").is_default(true), Printer::new("Slow")]
+        vec![Printer::new("Office").is_default(true), Printer::new("Card"), Printer::new("Late")]
+    }
+
+    fn applies_paper(&self) -> bool {
+        true
     }
 
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        self.0.borrow_mut().push(job.paper.map(str::to_string));
+        self.0.borrow_mut().push(job.paper.map(str::to_owned));
         Ok("Sent".into())
     }
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
-        if printer == "Slow" {
-            return Papers::Pending;
-        }
-        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
-        Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
+        let mut papers = match printer {
+            "Card" => crate::print::ppd_papers("*PaperDimension Letter/US Letter: \"612 792\"\n"),
+            _ => vec![],
+        };
+        let saved = [("Jar", 144.5, 72.0), ("Lid", 144.5, 72.0), ("My Letter", 612.0, 792.0), ("Flyer", 792.0, 612.0), ("Dot", 2.0, 2.0)];
+        let saved = saved.into_iter().filter(|(name, ..)| printer != "Late" || *name != "Lid");
+        crate::print::add_saved_papers(&mut papers, saved.map(|(name, w, h)| (name.to_string(), w, h)));
+        Papers::Ready(papers)
     }
 }
 
 #[test]
-fn windows_paper_sizes_that_share_a_name_are_all_listed() {
-    // A driver form whose name looks like a size suffix is a size of its own.
-    let out = "256\tCustom\t400\t600\r\n256\tCustom\t500\t1181\r\n256\tCustom\t400\t600\r\n256\tCustom 500x1181\t520\t720\r\n\
-        256\tCustom (4 x 6 in)\t300\t300\r\n";
-    let papers = crate::print::windows_papers(out);
-    let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
-    // Both sizes named Custom are listed, with their sizes; the repeat of the first size is left out,
-    // and a shown name another form already has gets a number.
-    assert_eq!(labels, ["Custom (4 x 6 in) 2", "Custom (5 x 11.81 in)", "Custom 500x1181", "Custom (4 x 6 in)"]);
-    let mut keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!(keys.len(), 4, "{keys:?}");
-    assert!((papers[1].width - 360.0).abs() < 1e-9 && (papers[1].height - 850.32).abs() < 1e-9);
+fn sizes_saved_in_macos_are_listed_by_name_and_print_at_their_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    // The saved size, the printer and the paper its job asks for.
+    let cases = [
+        // On a driver without papers of its own, the dialog's own papers stay too.
+        ("Office", "printer:Custom.144.5x72\tJar", (144.5, 72.0), Some("Custom.144.5x72")),
+        ("Card", "printer:Custom.144.5x72\tLid", (144.5, 72.0), Some("Custom.144.5x72")),
+        // Sizes of a paper the dialog or the driver has keep their names, and that paper stays `letter`.
+        ("Card", "printer:Custom.612x792\tMy Letter", (612.0, 792.0), Some("Custom.612x792")),
+        ("Card", "printer:Custom.792x612\tFlyer", (792.0, 612.0), Some("Custom.792x612")),
+        ("Card", "letter", (612.0, 792.0), Some("Letter")),
+        ("Office", "a4", (595.28, 841.89), None),
+    ];
+    for (printer, media, (width, height), paper) in cases {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "printer", json!(printer));
+        pump(&mut app);
+        assert!(try_set(&mut app, "media", json!("printer:Custom.2x2\tDot")).is_err(), "2 pt is under the smallest paper");
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        if media.starts_with("printer:") {
+            let f = fields(&app);
+            assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(width), Some(height)), "{media}: {f}");
+        }
+        confirm(&mut app);
+        assert!(!is_open(&app), "{media}");
+        assert_eq!(sent.borrow_mut().pop(), Some(paper.map(str::to_owned)), "{printer}, {media}");
+    }
+}
+
+#[test]
+fn a_size_saved_in_macos_stays_chosen_on_another_printer() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Card"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["media"], "printer:Custom.144.5x72\tLid");
+    confirm(&mut app);
+    assert_eq!(*sent.borrow(), [Some("Custom.144.5x72".to_string())]);
+}
+
+#[test]
+fn a_saved_size_removed_in_macos_becomes_custom_not_another_of_its_size() {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let services = Services { print: Some(Box::new(SavedPaperPrint(sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 60})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom.144.5x72\tLid"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Late"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!((f["media"].as_str(), f["width"].as_f64(), f["height"].as_f64()), (Some("custom"), Some(144.5), Some(72.0)), "{f}");
+}
+
+#[test]
+fn a_driver_with_a_full_list_leaves_saved_sizes_their_room() {
+    let ppd: String = (0..450).map(|i| format!("*PaperDimension P{i}: \"{} 243\"\n", 100 + i)).collect();
+    let mut papers = crate::print::ppd_papers(&ppd);
+    assert_eq!(papers.len(), 400);
+    crate::print::add_saved_papers(&mut papers, (0..450).map(|i| (format!("Jar {i}"), 144.5, 72.0)));
+    assert_eq!(papers.iter().filter(|p| p.saved).count(), 400);
+    assert_eq!(papers[400].label, "Jar 0");
+}
+
+#[test]
+fn a_windows_form_named_like_a_custom_size_is_no_saved_size() {
+    let papers = crate::print::windows_papers(&driver_sizes("Custom.8\t850\t1100\nCustom.8\t827\t1169"));
+    assert_eq!(papers.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["Custom.8\t850x1100", "Custom.8\t827x1169"]);
+    assert!(papers.iter().all(|p| p.saved_keyword().is_none()), "{papers:?}");
 }
 
 struct WindowsForms(&'static str);
@@ -958,7 +984,7 @@ impl PrintService for WindowsForms {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let out = if printer == "Reverse" { self.0.lines().rev().collect::<Vec<_>>().join("\n") } else { self.0.to_string() };
-        Papers::Ready(crate::print::windows_papers(&out))
+        Papers::Ready(crate::print::windows_papers(&driver_sizes(&out)))
     }
 }
 
@@ -1035,8 +1061,8 @@ impl PrintService for PendingKeywordPrint {
 
 #[test]
 fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
-    let out = "11\tA5\t582\t827\n11\tA5\t583\t827\n";
-    let papers = crate::print::windows_papers(out);
+    let out = "A5\t582\t827\nA5\t583\t827\n";
+    let papers = crate::print::windows_papers(&driver_sizes(out));
     assert_eq!(papers.len(), 2);
     assert!(papers[0].width < papers[1].width);
     assert_eq!(papers[0].height, papers[1].height);
@@ -1079,22 +1105,10 @@ fn a_held_print_keeps_the_paper_keyword_when_the_lookup_finishes() {
 }
 
 #[test]
-fn an_explicit_paper_is_refused_when_the_print_path_cannot_apply_it() {
-    let (mut app, jobs) = app();
-    assert!(app.run("file.print", json!({"paper": "Letter"})).is_err());
-    assert!(jobs.borrow().is_empty());
-
-    let sent = SentPapers::default();
-    app.services.print = Some(Box::new(KeywordPrint(sent.clone(), true)));
-    assert!(app.run("file.print", json!({"paper": "Letter", "directPdf": true})).is_err());
-    assert!(sent.borrow().is_empty());
-}
-
-#[test]
 fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
-    for out in ["256\tCustom\t400\t600\n256\tCustom\t500\t700\n", "11\tA5\t582\t827\n11\tA5\t583\t827\n"] {
-        let papers = crate::print::windows_papers(out);
-        let reverse = crate::print::windows_papers(&out.lines().rev().collect::<Vec<_>>().join("\n"));
+    for out in ["Custom\t400\t600\nCustom\t500\t700\n", "A5\t582\t827\nA5\t583\t827\n"] {
+        let papers = crate::print::windows_papers(&driver_sizes(out));
+        let reverse = crate::print::windows_papers(&driver_sizes(&out.lines().rev().collect::<Vec<_>>().join("\n")));
         for paper in &papers {
             let other = reverse.iter().find(|p| (p.width, p.height) == (paper.width, paper.height)).unwrap();
             assert_eq!(paper.key, other.key);
@@ -1134,13 +1148,13 @@ impl PrintService for SharedNameForms {
 
     fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
         let out = if printer == "Double" {
-            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+            "Custom\t400\t600\nCustom\t500\t700\nLetter\t850\t1100\nLetter\t1100\t850\n"
         } else if printer == "Sideways" {
-            "1\tLetter\t1100\t850\n"
+            "Letter\t1100\t850\n"
         } else {
-            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+            "Custom\t400\t600\nLetter\t850\t1100\n"
         };
-        Papers::Ready(crate::print::windows_papers(out))
+        Papers::Ready(crate::print::windows_papers(&driver_sizes(out)))
     }
 }
 
@@ -1184,95 +1198,6 @@ fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_size
     assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
 }
 
-#[test]
-fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
-    let name = "é".repeat(128);
-    let suffix = " (4 x 6 in)";
-    let prefix: String = name.chars().take(128 - suffix.chars().count()).collect();
-    let collision = format!("{prefix}{suffix}");
-    let out = format!("256\t{name}\t400\t600\n256\t{name}\t500\t700\n256\t{collision}\t300\t300\n");
-    let papers = crate::print::windows_papers(&out);
-    assert_eq!(papers.len(), 3);
-    assert!(papers.iter().all(|p| p.label.chars().count() <= 128));
-    assert!(papers[0].label.ends_with(" (4 x 6 in) 2"), "{:?}", papers[0]);
-    assert!(papers[1].label.ends_with(" (5 x 7 in)"), "{:?}", papers[1]);
-    assert_eq!(papers[2].label, collision);
-    for (i, paper) in papers.iter().enumerate() {
-        assert!(papers[i + 1..].iter().all(|p| p.label != paper.label));
-    }
-}
-
-/// A print queue that puts each page on the paper as it is, as `lp` does.
-struct UprightQueue(Jobs);
-
-impl PrintService for UprightQueue {
-    fn printers(&mut self) -> Vec<Printer> {
-        vec![]
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        MockPrint(self.0.clone()).print(job)
-    }
-
-    fn turns_landscape(&self) -> bool {
-        false
-    }
-}
-
-/// What a queue that makes the copies was sent: each job's (copies, collate, pages in its PDF).
-type Copies = std::sync::Arc<std::sync::Mutex<Vec<(u32, bool, usize)>>>;
-
-/// A print queue that makes the copies; `shared` submits on the desktop's worker.
-struct CopyQueue {
-    sent: Copies,
-    shared: bool,
-}
-
-impl PrintService for CopyQueue {
-    fn printers(&mut self) -> Vec<Printer> {
-        vec![Printer::new("Office").is_default(true)]
-    }
-
-    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        submit_copy_job(&self.sent, job)
-    }
-
-    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
-        let sent = self.sent.clone();
-        self.shared.then(|| {
-            let submit: crate::print::SharedPrintFn = std::sync::Arc::new(move |job| submit_copy_job(&sent, job));
-            submit
-        })
-    }
-
-    fn makes_copies(&self) -> bool {
-        true
-    }
-
-    fn scripts_may_print(&self) -> bool {
-        true
-    }
-}
-
-fn submit_copy_job(sent: &Copies, job: &PrintJob) -> Result<String, String> {
-    if job.printer == Some("Offline") {
-        return Err("Printer offline".into());
-    }
-    sent.lock().unwrap().push((job.copies, job.collate, pages(job.pdf)));
-    Ok("Sent".into())
-}
-
-pub(super) fn linked_print_document(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
-    let source = dir.join("photo.png");
-    let saved = dir.join("print.vectorcraft");
-    image::RgbaImage::from_pixel(600, 300, image::Rgba([180, 20, 40, 255])).save(&source).unwrap();
-    app.session.execute("file.new", &json!({"width": 120, "height": 90})).unwrap();
-    let placed = app.session.execute("file.place", &json!({"path": source, "at": [60, 45]})).unwrap();
-    assert_eq!(placed["linked"], true);
-    app.session.execute("document.save", &json!({"path": saved})).unwrap();
-    (source, saved)
-}
-
 pub(super) fn reopen_linked_print_preview(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> std::path::PathBuf {
     let (source, saved) = linked_print_document(app, dir);
     let bytes = std::fs::read(&source).unwrap();
@@ -1303,12 +1228,15 @@ fn a_sent_print_shows_a_warning_when_linked_art_uses_its_preview() {
         crate::background::wait_all(&mut app);
         assert_eq!(sent.lock().unwrap().len(), 2);
         let warning = "linked image output as its preview";
-        assert!(reply["warnings"].to_string().contains(warning), "{reply}");
         assert!(app.ui.status.contains(warning), "shared: {shared}, status: {:?}", app.ui.status);
         let (status, notes) = app.ui.status_notes.as_ref().unwrap();
         assert_eq!(&app.ui.status, status);
-        assert_eq!(notes, &crate::io::notes_of(&reply));
-        assert!(notes.len() > 1, "{notes:?}");
+        assert!(notes.len() > 1 && notes[0].contains(warning), "{notes:?}");
+        if shared {
+            assert!(reply.get("warnings").is_none(), "the worker composes the job after the reply: {reply}");
+        } else {
+            assert_eq!(notes, &crate::io::notes_of(&reply));
+        }
 
         let refused = app.run("file.print", json!({"printer": "Offline"}));
         if shared {
@@ -1433,7 +1361,9 @@ fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
 
         fn papers(&mut self, _: &str, _: bool) -> Papers {
             Papers::Ready(
-                ["CR80", "CR80Alt"].map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0 }).to_vec(),
+                ["CR80", "CR80Alt"]
+                    .map(|key| crate::print::Paper { key: key.into(), label: key.into(), width: 153.0, height: 243.0, saved: false })
+                    .to_vec(),
             )
         }
     }
@@ -1457,61 +1387,6 @@ fn dialog_discards_pending_print_when_equal_size_driver_paper_changes() {
     assert!(jobs.run_next());
     pump(&mut app);
     assert_eq!(*sent.borrow(), [Some("CR80Alt".into())]);
-}
-
-#[test]
-fn print_saved_without_a_service_keeps_its_link_warning_notes() {
-    let written = Written::default();
-    let captured = written.clone();
-    let services = Services {
-        download: Some(Box::new(move |name, bytes| {
-            captured.borrow_mut().push((name.into(), bytes.to_vec()));
-            Ok(())
-        })),
-        ..Default::default()
-    };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    let dir = vectorcraft_testkit::TempDir::new("print-saved-missing-link");
-    let (source, saved) = linked_print_document(&mut app, &dir);
-    std::fs::remove_file(source).unwrap();
-    app.session.execute("document.open", &json!({"path": saved})).unwrap();
-    let reply = app.run("file.print", json!({"settings": {"graphics": {"fonts": "none"}}})).unwrap();
-    assert_eq!(reply["printed"], false);
-    assert_eq!(pages(&written.borrow()[0].1), 1);
-    assert!(app.ui.status.contains("linked image output as its preview"), "{}", app.ui.status);
-    assert!(app.ui.status.contains("saved as a PDF"), "{}", app.ui.status);
-    let (status, notes) = app.ui.status_notes.as_ref().unwrap();
-    assert_eq!(&app.ui.status, status);
-    assert!(notes.iter().any(|note| note.contains("linked image output as its preview")), "{notes:?}");
-    assert!(notes.len() > 1, "{notes:?}");
-}
-
-#[test]
-fn a_queue_that_makes_the_copies_gets_one_with_their_number() {
-    for shared in [false, true] {
-        let sent = Copies::default();
-        let services = Services { print: Some(Box::new(CopyQueue { sent: sent.clone(), shared })), ..Default::default() };
-        let mut app = VectorcraftApp::new(Session::new(), services);
-        app.run("file.new", json!({"width": 120, "height": 90, "artboards": 3})).unwrap();
-        for collate in [true, false] {
-            let r = app.run("file.print", json!({"settings": {"copies": 148, "collate": collate}})).unwrap();
-            assert_eq!((r["pages"].clone(), r["copies"].clone(), r["collate"].clone()), (json!(444), json!(148), json!(collate)));
-            crate::background::wait_all(&mut app);
-        }
-        // The printer's own PDF interpreter gets every copy in the PDF.
-        app.run("file.print", json!({"settings": {"copies": 2, "collate": false}, "directPdf": true})).unwrap();
-        crate::background::wait_all(&mut app);
-        assert_eq!(*sent.lock().unwrap(), [(148, true, 3), (148, false, 3), (1, true, 6)], "shared: {shared}");
-        // A saved file holds every copy.
-        let written: Written = Rc::default();
-        let w = written.clone();
-        app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
-            w.borrow_mut().push((p.to_string(), b.to_vec()));
-            Ok(())
-        }));
-        app.run("file.print", json!({"path": "/tmp/job.pdf", "settings": {"copies": 2}})).unwrap();
-        assert_eq!(pages(&written.borrow()[0].1), 6);
-    }
 }
 
 #[test]
@@ -1586,23 +1461,6 @@ fn setup_opens_the_settings_of_the_printer_chosen() {
     pump(&mut app);
     let r = call_raw(&mut app, "ui.click", json!({"control": {"name": "Setup…"}}));
     assert_eq!(r["ok"], false, "{r}");
-}
-
-#[test]
-fn a_landscape_job_goes_upright_to_a_queue_that_does_not_turn_it() {
-    let sizes = |pdf: &[u8]| vectorcraft_pdf::info(pdf, None).unwrap().pages.iter().map(|p| (p.width, p.height)).collect::<Vec<_>>();
-    let landscape = json!({"settings": {"autoRotate": false, "orientation": "landscape", "artboards": "range", "range": "1"}});
-    // The desktop's queue: Letter upright, the art turned on it.
-    let jobs = Jobs::default();
-    let services = Services { print: Some(Box::new(UprightQueue(jobs.clone()))), ..Default::default() };
-    let mut desktop = VectorcraftApp::new(Session::new(), services);
-    desktop.run("file.new", json!({"width": 120, "height": 90})).unwrap();
-    desktop.run("file.print", landscape.clone()).unwrap();
-    assert_eq!(sizes(&jobs.borrow()[0].2), [(612.0, 792.0)]);
-    // A service that turns pages itself (the browser's dialog) gets the landscape page.
-    let (mut app, jobs) = app();
-    app.run("file.print", landscape).unwrap();
-    assert_eq!(sizes(&jobs.borrow()[0].2), [(792.0, 612.0)]);
 }
 
 #[test]
@@ -1900,6 +1758,60 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
 }
 
+/// With every ink off the preview is refused, and the inks are still listed: one of them can be turned on again.
+#[test]
+fn the_inks_stay_listed_when_none_is_set_to_print() {
+    for mode in ["separations", "inRipSeparations"] {
+        let (mut app, _) = app();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "section", json!("Output"));
+        set(&mut app, "output.mode", json!(mode));
+        pump(&mut app);
+        for ink in ["Cyan", "Magenta", "Yellow", "Black"] {
+            press_control(&mut app, json!({"name": ink, "role": "CheckBox"}));
+        }
+        let printed = |app: &VectorcraftApp| {
+            let inks = fields(app)["output"]["inks"].as_array().cloned().unwrap_or_default();
+            inks.iter().map(|ink| (ink["name"].as_str().unwrap().to_string(), ink["print"] == true)).collect::<Vec<_>>()
+        };
+        let off = ["Cyan", "Magenta", "Yellow", "Black"].map(|ink| (ink.to_string(), false));
+        assert_eq!(printed(&app), off, "{mode}");
+        press_control(&mut app, json!({"name": "Black", "role": "CheckBox"}));
+        assert_eq!(printed(&app)[3], ("Black".to_string(), true), "{mode}");
+    }
+}
+
+/// Mode › In-RIP Separations lists the document's inks as Separations does, prints one page a sheet and dims Print as
+/// Bitmap.
+#[test]
+fn in_rip_separations_list_the_inks_and_print_one_page_a_sheet() {
+    let (mut app, jobs) = app();
+    app.run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // Print as Bitmap takes input in composite output only.
+    set(&mut app, "advanced.printAsBitmap", json!(true));
+    set(&mut app, "section", json!("Output"));
+    set(&mut app, "output.mode", json!("inRipSeparations"));
+    pump(&mut app);
+    press(&mut app, "Convert Gold to process");
+    assert_eq!(fields(&app)["output"]["inks"], json!([{"name": "Gold", "print": true, "convertToProcess": true}]));
+    set(&mut app, "output.overprintBlack", json!(true));
+    assert_eq!(fields(&app)["output"]["overprintBlack"], true);
+    assert_eq!(super::print::shown_plate(&app), None, "the preview shows the composite page");
+    press(&mut app, "Advanced");
+    assert!(try_set(&mut app, "advanced.printAsBitmap", json!(false)).is_err(), "Print as Bitmap is for composite output");
+    assert_eq!(bitmap_rows(&mut app).0, Some(false), "its resolution too");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog");
+    let back = vectorcraft_pdf::import(&jobs.borrow()[0].2).unwrap();
+    assert_eq!(back.artboards.len(), 3, "a page for each artboard");
+    let mut images = 0;
+    back.walk(|n| images += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(images, 0, "the art prints as it is");
+}
+
 #[test]
 fn the_print_preview_steps_through_sheets_and_not_copies_on_one_sheet() {
     let (mut app, _) = app();
@@ -2003,6 +1915,29 @@ fn a_separations_preview_separates_raster_effects() {
     assert_eq!(render(None).pixels, composite.pixels, "plate rendering does not change composite state");
 }
 
+/// The picture of a spot ink's plate shows the ink of an object whose Inner Glow in Difference makes
+/// it an image, unless the ink prints as process.
+#[test]
+fn a_separations_preview_keeps_the_spot_ink_under_a_glow_in_difference() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Ink"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "stylize.innerGlow", "params": glow})).unwrap();
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (to_process, inked) in [(false, true), (true, false)] {
+        let output = json!({"output": {"mode": "separations", "spotsToProcess": to_process}});
+        let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(output).unwrap();
+        let image = super::print::art_image(&s.active().unwrap().doc, set.print_layers, area, Some((&set, "Ink")), false);
+        let center = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2];
+        assert_eq!(center.r() < 20, inked, "Convert All Spot Colors to Process {to_process}: {center:?}");
+    }
+}
+
 #[test]
 fn a_separations_preview_preserves_character_overprints() {
     for stroke in [false, true] {
@@ -2052,6 +1987,41 @@ fn a_simulated_composite_preview_darkens_character_overprints() {
     let simulated = super::print::art_image(doc, layers, area, None, true);
     let p = simulated.pixels[glyph];
     assert!(p.r() < 100 && p.g() > p.b() + 40, "yellow overprinting cyan previews as green, as it prints: {p:?}");
+}
+
+/// The preview pictures a layer's own fill without the shapes of its template sublayers, which
+/// never print: as composite art, with simulated overprints and as an ink's plate, including symbol instances.
+#[test]
+fn the_preview_leaves_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_doc::{Node, NodeKind, Symbol};
+
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    for symbol in [false, true] {
+        for (plate, simulate) in [(false, false), (false, true), (true, false)] {
+            let picture = |template| {
+                let mut doc = crate::testing::filled_layer_with_sublayer(template);
+                if symbol {
+                    let art = doc.layers.pop().unwrap();
+                    doc.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+                    let layer = doc.add_layer(None);
+                    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+                    doc.insert(Some(layer), 0, instance).unwrap();
+                }
+                super::print::art_image(&doc, set.print_layers, area, plate.then_some((&set, "Magenta")), simulate)
+            };
+            let template = picture(true);
+            assert!(!template.pixels.is_empty(), "the preview has pixels");
+            assert!(
+                template.pixels.iter().all(|p| *p == egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: the template prints nothing"
+            );
+            assert!(
+                picture(false).pixels.iter().any(|p| *p != egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: an ordinary sublayer prints"
+            );
+        }
+    }
 }
 
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether
@@ -2367,6 +2337,153 @@ fn every_number_and_length_field_is_named() {
     }
 }
 
+/// A print service that names no printers, as the browser's.
+struct UnnamedPrinters(OptionJobs);
+
+impl PrintService for UnnamedPrinters {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
+        Ok("Printing".into())
+    }
+}
+
+#[test]
+fn a_service_that_names_no_printers_prints_without_the_saved_driver_options() {
+    let (mut app, jobs) = driver_app();
+    app.services.print = Some(Box::new(UnnamedPrinters(jobs.clone())));
+    app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
+    // From the Print dialog, then without it.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    assert!(app.ui.status.contains("InputSlot"), "{}", app.ui.status);
+    let receipt = app.run("file.print", json!({"printerOptions": {"MediaType": "Glossy"}})).unwrap();
+    assert_eq!(receipt["ignoredPrinterOptions"], json!(["InputSlot", "MediaType"]));
+    assert_eq!(receipt["printer"], Value::Null);
+    assert_eq!(&*jobs.borrow(), &[(None, vec![]), (None, vec![])]);
+}
+
+#[test]
+fn a_pending_options_lookup_never_displays_another_printers_choices() {
+    let (mut app, jobs) = driver_app();
+    let pending = Rc::new(Cell::new(false));
+    app.services.print = Some(Box::new(DriverOptions { jobs, default_proofer: true, pending: pending.clone() }));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Proofer"));
+    assert!(printer_option_names(&mut app).iter().any(|name| name == "Media Type"));
+    pending.set(true);
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Reading printer options…"), "{names:?}");
+    assert!(!names.iter().any(|name| name == "Media Type"), "{names:?}");
+    pending.set(false);
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|name| name == "Paper Source"), "{names:?}");
+}
+
+/// The names in the accessibility tree of a frame of the Printer Options section.
+fn printer_option_names(app: &mut VectorcraftApp) -> Vec<String> {
+    set(app, "section", json!("Printer Options"));
+    pump(app);
+    pump(app);
+    let ctx = ctx(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect()
+}
+
+#[test]
+fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with_the_choice() {
+    let (mut app, jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|n| n == "Media Type"), "Proofer's media type in {names:?}");
+    assert!(!names.iter().any(|n| n == "Paper Source"), "Proofer has no tray: {names:?}");
+    // Another printer lists its own options.
+    set(&mut app, "printer", json!("Office"));
+    let names = printer_option_names(&mut app);
+    assert!(names.iter().any(|n| n == "Paper Source"), "Office's tray in {names:?}");
+    // The user picks Tray 2 in the list, as a click on the select and then on the choice does.
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Tray 2");
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2", "{}", fields(&app));
+    // The other option stays on the printer's own choice.
+    assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
+    // Printer Default leaves the tray to the printer again, and Tray 2 is picked back.
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Printer Default");
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "", "{}", fields(&app));
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Tray 2");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    let sent = jobs.borrow()[0].clone();
+    assert_eq!(sent.0.as_deref(), Some("Office"));
+    assert!(sent.1.contains(&("InputSlot".to_string(), "Tray2".to_string())), "{:?}", sent.1);
+    // The choice is kept with the document's print settings, and the next Print starts from it.
+    let saved = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_eq!(saved["printerOptions"]["InputSlot"], "Tray2");
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2");
+}
+
+#[test]
+fn a_choice_the_new_printer_lacks_is_taken_back_and_one_it_does_not_offer_is_kept() {
+    let (mut app, jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    pump(&mut app);
+    set(&mut app, "printerOptions", json!({"InputSlot": "Tray2", "MediaType": "Glossy"}));
+    // Proofer has no Glossy paper and no tray.
+    set(&mut app, "printer", json!("Proofer"));
+    pump(&mut app);
+    pump(&mut app);
+    assert_eq!(fields(&app)["printerOptions"], json!({"InputSlot": "Tray2"}));
+    // A preset chosen for the same printer is checked the same way: Proofer has no Glossy paper.
+    app.run("print.presets.save", json!({"name": "Shiny", "settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    pump(&mut app);
+    set(&mut app, "preset", json!("Shiny"));
+    pump(&mut app);
+    pump(&mut app);
+    assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
+    confirm(&mut app);
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
+}
+
+#[test]
+fn a_saved_choice_the_printer_lacks_does_not_come_back_with_the_saved_settings() {
+    let (mut app, jobs) = driver_app();
+    app.run("print.setup", json!({"settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // Proofer has no Glossy paper: the dialog takes it back, and Print sends no media type.
+    set(&mut app, "printer", json!("Proofer"));
+    pump(&mut app);
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
+    let saved = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_ne!(saved["printerOptions"]["MediaType"], "Glossy", "{saved}");
+    // Options set from outside are keyword → choice.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    for value in [json!("invalid"), json!({"MediaType": 2})] {
+        assert!(try_set(&mut app, "printerOptions", value.clone()).is_err(), "{value}");
+    }
+    set(&mut app, "printerOptions", json!({"MediaType": "Matte"}));
+    assert_eq!(fields(&app)["printerOptions"], json!({"MediaType": "Matte"}));
+}
+
 /// Opens the dialog of `command` and checks its params text against the last dialog `ui.inspect` lists: the text says
 /// the dialog's key is null, and names `fields`, each of which the dialog lists.
 fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {
@@ -2457,33 +2574,40 @@ fn a_note_starts_at_the_controls_of_its_section() {
     let intent = panel.value_role("Rendering intent", Role::COMBO_BOX).expect("the menu's value");
     let menu = panel.painted(&intent);
     let menu = menu.first().unwrap_or_else(|| panic!("the menu's {intent:?} is painted: {:?}", panel.texts()));
-    let note = panel.painted("How colours outside the press's gamut are separated.");
+    let note = panel.painted("How colors outside the press's gamut are separated.");
     let note = note.first().unwrap_or_else(|| panic!("the note is painted: {:?}", panel.texts()));
     assert!((note.left() - menu.left()).abs() <= 1.0, "the note {note:?} starts at the menu's text {menu:?}");
 }
 
+/// Every driver option shows, one under another, and the section is no wider than the others.
 #[test]
-fn print_past_max_pages_neither_prints_nor_saves() {
-    // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.
-    let (mut app, jobs) = app();
-    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 5})).unwrap();
-    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
-    assert!(jobs.borrow().is_empty(), "nothing is sent");
-    // Within the limit the job prints as before.
-    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 6})).unwrap();
-    assert_eq!((r["pages"].clone(), r["printed"].clone()), (json!(6), json!(true)));
-    assert_eq!(jobs.borrow().len(), 1);
-    // Saved to a path, a job past the limit writes nothing.
-    let written: Written = Rc::default();
-    let w = written.clone();
-    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
-        w.borrow_mut().push((p.to_string(), b.to_vec()));
-        Ok(())
-    }));
-    let r = app.run("file.print", json!({"path": "/tmp/job.pdf", "settings": {"copies": 2}, "maxPages": 5})).unwrap();
-    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
-    assert!(written.borrow().is_empty(), "nothing is written");
-    // A null limit is an error, not "no limit".
-    assert!(app.run("file.print", json!({"maxPages": null})).is_err());
-    assert_eq!(jobs.borrow().len(), 1, "nothing more is sent");
+fn every_printer_option_shows_one_under_another() {
+    let (mut app, _jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    let mut frame = |section: &str| {
+        set(&mut app, "section", json!(section));
+        pump(&mut app);
+        pump(&mut app);
+        let ctx = ctx(&app);
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let rect = |role: Role, name: &str| {
+            nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name)
+        };
+        (
+            rect(Role::Dialog, "Print"),
+            (section == "Printer Options").then(|| (rect(Role::ComboBox, "Paper Source"), rect(Role::ComboBox, "Media Type"))),
+        )
+    };
+    let (advanced, _) = frame("Advanced");
+    let (dialog, rows) = frame("Printer Options");
+    let (tray, media) = rows.unwrap();
+    assert!(media.width() > 0.0 && media.y0 >= tray.y1 && media.x0 == tray.x0, "stacked: {tray:?} {media:?}");
+    assert!(media.x1 <= dialog.x1, "inside the dialog: {media:?} {dialog:?}");
+    assert!(dialog.width() <= advanced.width() + 1.0, "no wider than Advanced: {} > {}", dialog.width(), advanced.width());
 }

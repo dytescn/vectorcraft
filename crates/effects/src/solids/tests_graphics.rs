@@ -13,7 +13,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new() })
+    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new(), blanks: HashMap::new() })
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
@@ -764,11 +764,30 @@ fn copying_symbol_art_charges_for_ruler_guides() {
         art: Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::IDENTITY })),
     };
 
-    // The walk visits the instance and the hidden root. The copy count also visits the root
-    // and its guide, even though the drawing walk skips the hidden root's children.
-    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 4)).unwrap().is_empty());
-    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 3)) else { panic!("the guide was not charged") };
+    // The walk visits the instance, the art's root, which draws though it is hidden, and its
+    // guide. The copy count also visits the root and the guide.
+    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 5)).unwrap().is_empty());
+    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 4)) else { panic!("the guide was not charged") };
     assert!(e.contains("too many objects"), "{e}");
+}
+
+/// A mapped symbol whose art's root is hidden draws, directly and through an instance in another
+/// symbol, and the hidden objects inside its art stay out.
+#[test]
+fn a_mapped_symbol_whose_root_is_hidden_draws() {
+    let mut d = document();
+    let mut inside = square(11, Rect::new(20.0, 0.0, 30.0, 10.0), Paint::solid(red()));
+    inside.visible = false;
+    let shown = square(12, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let mut root = Node::group(NodeId(13), vec![Arc::new(inside), Arc::new(shown)]);
+    root.visible = false;
+    let hidden = Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(root) };
+    d.symbols.push(hidden.clone());
+    let instance = Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
+    let holder = Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(Node::group(NodeId(15), vec![Arc::new(instance)])) };
+    for symbol in [&hidden, &holder] {
+        assert_eq!(pieces_of(&d, symbol, &mut 0).map(|p| p.len()), Ok(1), "{}", symbol.name);
+    }
 }
 
 #[test]
@@ -1216,6 +1235,27 @@ fn successful_symbol_reads_charge_the_same_work_in_either_order() {
     }
 }
 
+#[test]
+fn a_graphic_leaves_out_the_original_shapes_of_a_shaper_group_in_its_symbol() {
+    let mut d = document();
+    let shown = Rect::new(500.0, 500.0, 510.0, 510.0);
+    let mut sources = Node::group(NodeId(10), vec![Arc::new(square(11, Rect::new(480.0, 480.0, 560.0, 560.0), Paint::solid(Color::BLACK)))]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    sources.opacity = 0.0;
+    let mut art = Node::group(NodeId(12), vec![Arc::new(sources), Arc::new(square(13, shown, Paint::solid(red())))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Unmarked".into(), art: Arc::new(art.clone()) });
+    art.extras_mut().shaper = Some(Box::default());
+    d.symbols.push(Symbol { dynamic: false, name: "Shaped".into(), art: Arc::new(art) });
+    let mut symbols = SymbolArt::new(Some(&d));
+    let pieces = symbols.pieces("Shaped").unwrap().unwrap();
+    assert_eq!(pieces.iter().map(|p| p.paint.clone()).collect::<Vec<_>>(), [Paint::solid(red())]);
+    // The graphic is centered on and sized by the shapes the group shows.
+    let natural = d.symbol_natural_xf("Shaped").transform_rect_bbox(shown);
+    assert!(close(art_bounds(&d, "Shaped").unwrap(), natural), "{:?} {natural:?}", art_bounds(&d, "Shaped"));
+    // The first member of a group that is no Shaper group is drawn.
+    assert_eq!(symbols.pieces("Unmarked").unwrap().map(|p| p.len()), Ok(2));
+}
+
 /// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"
 /// (`bulk` unpainted squares) beside a red square, and whose symbol "Frames" places `copies`
 /// instances of "Frame" three times as wide.
@@ -1438,6 +1478,62 @@ fn cap_graphic_fills(art: &Node) -> Vec<FillLayer> {
         }
     });
     fills
+}
+
+/// The colors `art`'s fills show, in drawing order: a solid fill's, and each stop's of a gradient.
+fn shown_fills(art: &Node) -> Vec<[f32; 3]> {
+    let mut shown = vec![];
+    art.walk(&mut |n| {
+        for item in &n.appearance.items {
+            match item.paint() {
+                Paint::Solid { color, .. } => shown.push(color.to_rgb()),
+                Paint::Gradient(g) => shown.extend(g.gradient.stops.iter().map(|s| s.color.to_rgb())),
+                _ => {}
+            }
+        }
+    });
+    shown
+}
+
+/// Under a working RGB space other than sRGB, the faces, highlights and graphics of a solid show
+/// the colors they show in sRGB for a source that shows the same color: the light scales what the
+/// source shows, and is converted into the working space once.
+#[test]
+fn shaded_colors_show_the_same_under_a_wide_working_space() {
+    use vectorcraft_color::cms;
+    let settings = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+    let (srgb, wide) = (settings(cms::SRGB), settings(cms::PROPHOTO_RGB));
+    let source = Color::rgb(0.5, 0.3, 0.4);
+    let shown = cms::with_active(wide.clone(), || source.to_rgb());
+    let graphics = json!([{"symbol": "Mark", "scale": 400.0}]);
+    let turned = json!({"rotationX": -20.0, "rotationY": 35.0, "shade": true, "ambient": 30.0});
+    for (what, id, extra) in [
+        ("extrude with a material", EXTRUDE, json!({"graphics": graphics, "material": {"roughness": 0.5}})),
+        ("inflate with a material", INFLATE, json!({"graphics": graphics, "material": {"roughness": 0.5}})),
+        ("extrude with a bevel", EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10.0})),
+        ("classic extrude", super::super::CLASSIC_EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10.0})),
+        ("revolve", crate::revolve::REVOLVE, json!({"graphics": graphics})),
+        ("revolve with flat cut sides", crate::revolve::REVOLVE, json!({"angle": 200.0, "cap": true})),
+        ("revolve under a colored light", crate::revolve::REVOLVE, json!({"graphics": graphics, "lightColor": "#ffb060"})),
+    ] {
+        let mut params = turned.clone();
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let fills = |color: Color| {
+            let mut d = document();
+            Arc::make_mut(&mut d.symbols[0].art).appearance.set_fill(Paint::solid(color));
+            let mut n = object(id, params.clone());
+            n.appearance.set_fill(Paint::solid(color));
+            let art = if id == crate::revolve::REVOLVE { crate::revolve::revolve_art_in(Some(&d), &n) } else { solid_art_in(Some(&d), &n) };
+            shown_fills(&art.unwrap())
+        };
+        let want = cms::with_active(srgb.clone(), || fills(Color::rgb(shown[0], shown[1], shown[2])));
+        let got = cms::with_active(wide.clone(), || fills(source));
+        assert!(want.iter().any(|c| c.iter().zip(shown).any(|(a, b)| (a - b).abs() > 0.05)), "{what}: the light changes the color");
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1.5 / 255.0), "{what}: {g:?}, not {w:?}");
+        }
+    }
 }
 
 /// Cap graphics take the material's reflected light in their paint, keep their opacity, and

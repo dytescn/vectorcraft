@@ -1,7 +1,10 @@
 use super::*;
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
 use egui::vec2;
+use vectorcraft_color::Color;
+
+include!("../../tests/support/panels/appearance/tests.rs");
 
 #[test]
 fn halftone_inline_editor_normalizes_stored_style_case() {
@@ -10,15 +13,6 @@ fn halftone_inline_editor_normalizes_stored_style_case() {
     app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
     let n = node(&app);
     assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
-}
-
-/// A selected rectangle, for the panel's rows and footer.
-fn app_with_a_selected_rectangle() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({ "ids": [id] })).unwrap();
-    app
 }
 
 /// The object the panel lists, as the document holds it now.
@@ -99,21 +93,6 @@ fn appearance_row_popups_use_dock_width_and_fit_their_contents() {
         let tall = row_popup_height(link, id, title, 1320.0);
         assert!((short - tall).abs() <= 1.0, "{title} must fit its content at either height, got {short} and {tall}");
     }
-}
-
-/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
-/// plain actions. Add New Effect announces the menu it opens.
-#[test]
-fn the_footer_actions_are_buttons_without_a_pressed_state() {
-    use craft::ui::contract::{PopupKind, Role};
-
-    let panel = Panel::new(app_with_a_selected_rectangle(), show);
-    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
-        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
-        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
-    }
-    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
-    assert_eq!(panel.popup_kind("Clear Appearance"), None);
 }
 
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
@@ -497,34 +476,6 @@ fn drops_pick_the_command() {
 }
 
 #[test]
-fn groups_show_a_contents_row_and_type_a_characters_row_in_their_slot() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let a = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
-    let b = app.run("shape.rectangle", json!({"x": 30, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("object.group", json!({})).unwrap();
-    app.run("appearance.addFill", json!({})).unwrap();
-    app.run("appearance.addStroke", json!({})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let top = |panel: &Panel, name: &str| panel.rect(name).top();
-    assert!(top(&panel, "Stroke:") < top(&panel, "Fill:") && top(&panel, "Fill:") < top(&panel, "Contents"));
-    panel.app().run("appearance.moveItem", json!({"from": "contents", "to": 1})).unwrap();
-    panel.frame();
-    assert!(top(&panel, "Stroke:") < top(&panel, "Contents") && top(&panel, "Contents") < top(&panel, "Fill:"));
-    {
-        let mut app = panel.app();
-        let t = app.run("text.create", json!({"x": 0, "y": 60, "text": "Hi"})).unwrap()["id"].clone();
-        app.run("select.set", json!({"ids": [t]})).unwrap();
-    }
-    panel.frame();
-    assert!(panel.shows("Characters") && !panel.shows("Contents") && !panel.shows("Fill:"));
-    panel.app().run("appearance.addFill", json!({})).unwrap();
-    panel.frame();
-    assert!(top(&panel, "Fill:") < top(&panel, "Characters"));
-}
-
-#[test]
 fn the_characters_fill_chip_applies_a_swatch_to_the_text_or_active_range_and_undo_restores_it() {
     use craft::ui::contract::Role;
 
@@ -607,54 +558,6 @@ fn add_new_fill_selects_the_new_fill_alone() {
 }
 
 #[test]
-fn images_show_a_contents_row_with_new_fills_and_strokes_below_it() {
-    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let mut png = vec![];
-    {
-        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))).into();
-        let (__w, __h) = (__dyn.width(), __dyn.height());
-        let (__layout, __sample, __raw) = match __dyn {
-            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
-            image::DynamicImage::ImageLuma16(b) => (
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageLumaA16(b) => (
-                craft_image_codecs::ChannelLayout::GrayA,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgb16(b) => (
-                craft_image_codecs::ChannelLayout::Rgb,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            image::DynamicImage::ImageRgba16(b) => (
-                craft_image_codecs::ChannelLayout::Rgba,
-                craft_image_codecs::SampleType::U16,
-                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
-            ),
-            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
-        };
-        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
-        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
-            .map(|__b| png.extend_from_slice(&__b))
-    }
-    .unwrap();
-    app.run("file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
-    let mut panel = Panel::new(app, show);
-    assert!(panel.shows("Contents") && !panel.shows("Fill:") && !panel.shows("Stroke:"));
-    panel.app().run("appearance.addStroke", json!({})).unwrap();
-    panel.frame();
-    assert!(panel.rect("Contents").top() < panel.rect("Stroke:").top());
-}
-
-#[test]
 fn with_nothing_selected_it_lists_what_new_art_gets() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -693,6 +596,89 @@ fn with_nothing_selected_it_lists_what_new_art_gets() {
     let shown = panel.shows(&want);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert!(shown, "no {want:?}");
+}
+
+/// In a CMYK document the object's thumbnail and its Fill and Stroke swatches show out-of-gamut RGB and Lab paints as
+/// their nearest CMYK reproduction, a gradient's stops included; the object keeps the paints it has. An RGB document's
+/// panel shows them as they are.
+#[test]
+fn a_cmyk_documents_object_rows_show_printable_colors() {
+    let blue = Color::rgb8(0, 0, 255);
+    let lab = vectorcraft_color::cms::lab::srgb_to_lab([0.0, 1.0, 0.0]);
+    let green = Color::lab(lab.l, lab.a, lab.b);
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": crate::panels::color_json(&green), "keepModel": true})).unwrap();
+    let paints = |app: &VectorcraftApp| node(app).appearance.items.iter().map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let stored = paints(&app);
+    assert_eq!(stored.iter().filter_map(Paint::color).collect::<Vec<_>>(), [blue, green]);
+    let mut panel = Panel::new(app, show);
+    // The fill shows in the thumbnail and its swatch, the stroke in its swatch alone.
+    let printable = assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(panel.value("Fill swatch"), Some(crate::panels::srgba(&printable).to_hex()), "the swatch reads the color it shows");
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its paints");
+
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#0000ff"}]);
+    panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let stored = paints(&panel.app());
+    let Paint::Gradient(gradient) = &stored[0] else { panic!("a gradient fill") };
+    assert_eq!(gradient.gradient.stops[1].color, blue);
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its gradient");
+
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(previews_of(&mut panel, blue), 2, "an RGB document shows the fill itself");
+    assert_eq!(previews_of(&mut panel, Color::rgb8(0, 255, 0)), 1, "an RGB document shows the stroke itself");
+}
+
+/// The swatch list a Fill swatch opens in a CMYK document shows out-of-gamut swatches, a gradient's stops included, as
+/// printable colors, and repaints when the CMYK profile changes while it is open. Picking one applies the swatch's own
+/// color.
+#[test]
+fn a_cmyk_documents_swatch_list_shows_printable_colors() {
+    if !crate::testing::in_own_process("panels::appearance::tests::a_cmyk_documents_swatch_list_shows_printable_colors") {
+        return;
+    }
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill swatch");
+    panel.frame();
+    assert!(panel.shows("Vivid Blue") && panel.shows("Vivid Ramp"), "the list is open");
+    let shown = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
+    panel.click("Vivid Blue");
+    assert_eq!(node(&panel.app()).appearance.fill_paint().color(), Some(blue), "the pick applies the stored color");
+}
+
+/// The Characters row of type in a CMYK document shows the characters' fill and stroke as printable colors.
+#[test]
+fn a_cmyk_documents_characters_row_shows_printable_colors() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let characters = |app: &VectorcraftApp| [false, true].map(|stroke| node(app).proxy_paint_only(stroke, None).and_then(Paint::color));
+    assert_eq!(characters(&app), [Some(blue), Some(green)]);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Characters"));
+    assert_shown_printable(&mut panel, blue, 1);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(characters(&panel.app()), [Some(blue), Some(green)], "the characters keep their paints");
 }
 
 /// #4174: two circles with different fills and the same stroke, effect and opacity list the

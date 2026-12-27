@@ -414,20 +414,16 @@ struct Saved {
     queue: Option<JobQueue<(), Vec<(String, String)>>>,
 }
 
-/// The listing the menus show. One per process in the app; one per thread in unit tests, which run
-/// in parallel threads, each with its own folder.
+/// The listing the menus show. One per process in the app; one per thread in tests, which run in
+/// parallel threads, each with its own folder.
 fn saved() -> MutexGuard<'static, Saved> {
-    #[cfg(not(test))]
-    let saved: &'static Mutex<Saved> = {
-        static S: std::sync::OnceLock<Mutex<Saved>> = std::sync::OnceLock::new();
-        S.get_or_init(Default::default)
-    };
-    #[cfg(test)]
-    let saved: &'static Mutex<Saved> = {
-        thread_local!(static S: &'static Mutex<Saved> = Box::leak(Box::default()));
-        S.with(|s| *s)
-    };
-    saved.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static Mutex<Saved> = Box::leak(Box::default()));
+        return OF_THREAD.with(|s| *s).lock().unwrap_or_else(|e| e.into_inner());
+    }
+    static S: std::sync::OnceLock<Mutex<Saved>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The setups in `dir` as `view.proofSetup.list` lists them: file names only, at most 100 (the
@@ -511,6 +507,12 @@ fn list_saved(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// Changes whenever the menus' listing changes.
 pub fn saved_revision() -> u64 {
     saved().revision
+}
+
+/// Moves [`saved_revision`] on this test's thread with the listing left as it was.
+#[cfg(test)]
+pub(crate) fn bump_revision() {
+    saved().revision += 1;
 }
 
 /// View › Proof Setup's saved setups, each by its file's name, loading it with Proof Colors on.
@@ -952,13 +954,6 @@ mod tests {
         assert!(file.is_file(), "the picked file is saved");
         assert!(folder.is_dir());
         cancel_dialog(&mut app, &ctx);
-    }
-
-    /// A saved setup whose name ends in an ellipsis still loads when its menu item is chosen.
-    #[test]
-    fn a_saved_setup_named_with_an_ellipsis_loads() {
-        let p = json!({ "path": "Press….vcproof" });
-        assert_eq!(crate::menus::click_target("Press…", LOAD, &p), (LOAD.to_string(), p.clone()));
     }
 
     /// Load…'s picker starts in the Proof Setups folder once it exists, and in its own default
