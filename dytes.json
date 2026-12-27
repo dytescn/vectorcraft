@@ -9,17 +9,20 @@
   "license": "MIT OR Apache-2.0",
   "name": "vectorcraft",
   "platform-exports": {
-    "linux": {
+    "windows_x64": {
+      "./target/release/vectorcraft.exe": "vectorcraft.exe"
+    },
+    "linux_x64": {
       "./target/release/vectorcraft": "vectorcraft.bin"
     },
-    "macos": {
+    "linux_arm64": {
+      "./target/release/vectorcraft": "vectorcraft.arm"
+    },
+    "macos_x64": {
       "./target/release/vectorcraft": "vectorcraft.app"
     },
-    "windows": {
-      "./target/release/vectorcraft.exe": {
-        "file": "vectorcraft.exe",
-        "sha256": "96f22bdba55eb20f268e8bca800f1047b8e395cda167dc8831dfaf23cbb82046"
-      }
+    "macos_arm64": {
+      "./target/release/vectorcraft": "vectorcraft.app"
     }
   },
   "type": "design_soft",
